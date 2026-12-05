@@ -1,1 +1,11 @@
-{"name":"thermal-prep-preview","private":true,"scripts":{"dev":"python3 app.py --preview --port 4173"}}
+{
+  "name": "thermal-prep-preview",
+  "private": true,
+  "scripts": {
+    "dev": "python3 app.py --preview --port 4173",
+    "test:ui": "node scripts/ui-check.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

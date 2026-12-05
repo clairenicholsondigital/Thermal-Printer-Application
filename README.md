@@ -1,4 +1,4 @@
-# Thermal Prep 1.3.3
+# Thermal Prep 1.4.0
 
 A local PDF/image preparation and experimental Rongta F11 Bluetooth printing app for a Raspberry Pi 5 running **Raspberry Pi OS 64-bit with a desktop**. Upload a PDF, JPG or PNG, inspect the automatically prepared preview, connect the F11, then print one page. PNG and PDF downloads remain available.
 
@@ -57,14 +57,14 @@ Create a GitHub release for that exact commit, with tag `v` followed by the vers
 
 ## Everyday printing
 
-1. Upload or drop a PDF, JPG or PNG (up to 25 MB; images up to 40 megapixels). For a multi-page PDF, select the page you want.
-2. The app automatically fits the content to A4 at 203 DPI and prepares a monochrome preview. Both PDFs and images start with detail-preserving dithering, gentle sharpening, brightness/contrast 1.00 and coloured-line preservation off. JPEG orientation is respected and transparent PNG backgrounds become white paper.
-3. If needed, open **Adjust the result** to choose text, diagram or photo processing, rotate, or change contrast. Changes update automatically. There is no universal best setting for every original: inspect pale lines and fine detail in the preview.
-4. Turn on the F11, load an A4 thermal sheet and close other printer apps. Press **Connect F11**. The app finds the saved address and pairs/remembers it if necessary. Answer any pairing prompt using the printer’s supplied code.
-5. Press **Print**. The app prepares the exported PDF using the working script path, opens a fresh connection and sends one page once. It disconnects when finished. Already-paired printers can also be connected automatically by pressing Print directly.
-6. Check the physical page and choose **Printed correctly**. Transfer completion alone does not prove the page printed.
+Since 1.4.0 the app is one screen, matching the ThermoPrint Android app. At the top, **Printer** and **Paper** always say what is set; each opens a side panel.
 
-The default address is `E2:BF:FB:66:30:50`. **Print quality, paper & setup** contains scanning, the address, pairing, disconnect and the optional test page. **Save a prepared copy** contains the PNG/PDF downloads. Pairing is retained by the Pi. No print happens on upload or connection.
+1. **Choose a file** (or drop it on the button): PDF, JPG or PNG, up to 25 MB. A multi-page PDF shows ‹ Page 1 of 5 › arrows.
+2. The page is prepared for A4 at 203 DPI. Photos of paper have the grey lighting cleaned away by default (**Adjust → More options → Clean up paper background**). **Adjust** has three choices (**Text & music**, **Drawings**, **Photo**) and one **Lighter or darker** slider; every change applies by itself.
+3. Load one A4 sheet, shiny side to the print head (the line next to Print says so), then press **Print**. Print is the approval. Pages with quality warnings still ask you to confirm first. The app connects to the F11 for each print and disconnects afterwards.
+4. While the page comes out the screen says **Printing…**. Then **How did it come out?** **Fine** finishes in one tap (it records the result and confirms the paper); in a longer document the next page gets ready by itself. **Stuck**, **Blank** and **Squashed** give the next step and record the result in the problem report.
+
+The default address is `E2:BF:FB:66:30:50`. The **Printer** panel finds, pairs and connects the F11 and asks for a PIN when needed. **Help** has a test page, checks that run the driver and Bluetooth without printing, the problem report (diagnostics) and app updates. Save a copy (PNG or PDF) is the save icon on the preview. Updates are checked when the app opens and every 6 hours; a banner offers **Restart** when a new version is ready.
 
 ## Prepare and print your PDF
 
@@ -187,6 +187,12 @@ Sources accompanying the supplied research: [Rongta F11 support](https://rongtag
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## One-screen interface (1.4.0)
+
+The same simplifications as the Android app, without changing the print path: Bluetooth, the Rongta driver, 256-byte/50 ms sending, the 60 mm eject feed, the paper journal and duplicate-request protection are unchanged. The interface sends the same server requests in the same order: `print` with `confirmed:true` (and `warnings_confirmed` only after the quality question), then `outcome` and `paper-ready`. New on the server: an optional `clean_background` setting (off unless the interface turns it on, so existing outputs are unchanged) and a `stuck` print result. Fast sending from the Android app is not included until it has been proved on paper.
+
+`npm run test:ui` runs the browser check (real server for uploads and preparation, simulated printer that enforces the same rules) at 480, 800×480, 1024×600, 1280 and 1920 px.
 
 ## Paper-saving safeguards (1.3.1)
 

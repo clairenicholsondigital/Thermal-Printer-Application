@@ -187,6 +187,23 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(self.service.start('print','a'*32,self.snapshot,config=DEFAULTS,confirmed=True)['duplicate'])
         self.assertEqual(len(self.link.sent),1)
 
+    def test_one_tap_fine_and_stuck_follow_the_existing_paper_check(self):
+        # The interface's "Fine" is two existing calls: record "visible", then confirm the paper.
+        with patch('printer_service.prepare_job',return_value=(b'raw-packet',{'test':True})):
+            first=self.service.start('print','c'*32,self.snapshot,config=DEFAULTS,confirmed=True);self.link.release.set();self.wait()
+            state=self.service.state();self.assertEqual(state['paper_check']['status'],'check')
+            with self.assertRaises(PrinterError):self.service.start('print','d'*32,self.snapshot,config=DEFAULTS,confirmed=True)
+            self.service.outcome(first['task_id'],'visible');self.assertEqual(self.service.state()['paper_check']['status'],'check')
+            self.service.paper_ready(state['paper_check']['task_id'],True);self.assertIsNone(self.service.state()['paper_check'])
+            second=self.service.start('print','e'*32,self.snapshot,config=DEFAULTS,confirmed=True);self.wait()
+            # "Stuck" is a recorded result: the paper becomes uncertain until it is confirmed clear.
+            self.service.outcome(second['task_id'],'stuck')
+            self.assertEqual(self.service.state()['paper_check']['status'],'uncertain')
+            self.assertEqual(self.service.diagnostics()['observed_result']['outcome'],'stuck')
+            with self.assertRaises(PrinterError):self.service.outcome(second['task_id'],'jammed')
+            self.service.paper_ready(self.service.state()['paper_check']['task_id'],True)
+        self.assertEqual(len(self.link.sent),2)
+
     def test_driver_failure_sends_nothing(self):
         with patch('printer_service.prepare_job',side_effect=PrinterError('bad driver')):
             self.service.start('print','a'*32,self.snapshot,config=DEFAULTS,confirmed=True);self.wait()

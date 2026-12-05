@@ -339,7 +339,7 @@ class PrinterService:
         self.bluez.answer(data.get("id"),data.get("value"))
 
     def outcome(self,identifier,outcome):
-        if outcome not in ("visible","blank","no-response","distorted"):
+        if outcome not in ("visible","blank","stuck","no-response","distorted"):
             raise PrinterError("Choose one of the displayed print results.")
         with self.lock:
             if self.active() or not self.last_print or identifier!=self.last_print["task_id"]:
