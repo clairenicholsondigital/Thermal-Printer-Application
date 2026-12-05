@@ -18,6 +18,12 @@ async function api(path, body, extra={}) {
 }
 function lookValue() { return document.querySelector('input[name=look]:checked')?.value || 'diagram'; }
 function sizeValue() { return document.querySelector('input[name=size]:checked')?.value || 'fit'; }
+function positionValue() { return document.querySelector('input[name=position]:checked')?.value || 'middle'; }
+// This printer's measured size correction (printed ÷ intended), kept on the Pi in the browser's storage.
+function correction() {
+  try { const c = JSON.parse(localStorage.getItem('thermalprep.correction') || '{}'); const ok = v => typeof v === 'number' && v >= 0.5 && v <= 1.5; return {across:ok(c.across) ? c.across : 1, along:ok(c.along) ? c.along : 1}; }
+  catch { return {across:1, along:1}; }
+}
 function setLook(value) { (document.querySelector(`input[name=look][value="${value}"]`) || document.querySelector('input[name=look][value="diagram"]')).checked = true; }
 function mediaValue() { return Number(document.querySelector('input[name=media]:checked')?.value || 101); }
 function setMedia(value) { (document.querySelector(`input[name=media][value="${value}"]`) || document.querySelector('input[name=media][value="101"]')).checked = true; }
@@ -36,7 +42,7 @@ function settings() {
   return {page:Number($('page').value), paper:'a4', dpi:203, orientation:$('orientation').value, rotation:Number($('rotation').value),
     crop:$('crop').checked, margin:Number($('margin').value), mode:$('mode').value, threshold:Number($('threshold').value),
     brightness:Number($('brightness').value), contrast:Number($('contrast').value), coloured_lines:$('coloured_lines').checked,
-    sharpen:$('sharpen').checked, clean_background:$('clean_background').checked, size:sizeValue()};
+    sharpen:$('sharpen').checked, clean_background:$('clean_background').checked, size:sizeValue(), position:positionValue(), ...correction()};
 }
 
 // Friendly document name: "Screenshot_20261205_143957_com_android_chrome_Chrome.jpg" → "Screenshot · 5 Dec".
@@ -70,7 +76,8 @@ function documentControls() {
   // How big it will come out, so the size can be checked before a sheet is used.
   const mm = result && result.content_mm, shrunk = result && result.settings.size === 'actual' && !result.actual_size;
   $('size-note').hidden = !mm;
-  if (mm) $('size-note').textContent = result.actual_size ? `Prints at actual size: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm on A4.` : shrunk ? `Too big for actual size, so shrunk to fit: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.` : `Fills the page: prints ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.`;
+  const corrected = result && result.correction && (result.correction[0] !== 1 || result.correction[1] !== 1) ? ' (corrected for this printer)' : '';
+  if (mm) $('size-note').textContent = result.actual_size ? `Prints at actual size: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm on A4${corrected}.` : shrunk ? `Too big for actual size, so shrunk to fit: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.` : `Fills the page: prints ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.`;
   $('guide-paper').textContent = loose() ? 'Load one A4 sheet, shiny side to the print head.' : 'Check the folded pack can feed freely.';
 }
 // Changes apply by themselves (the server prepares the page again).
@@ -135,7 +142,7 @@ $('page-next').addEventListener('click', () => goToPage(Number($('page').value) 
 $('page').addEventListener('change', () => goToPage(Number($('page').value) || 1));
 // Adjust
 document.querySelectorAll('input[name=look]').forEach(el => el.addEventListener('change', () => { const look = lookValue(); $('clean_background').checked = look !== 'photo'; $('sharpen').checked = true; toneChanged(); markDirty(0); }));
-document.querySelectorAll('input[name=size]').forEach(el => el.addEventListener('change', () => markDirty(0)));
+document.querySelectorAll('input[name=size],input[name=position]').forEach(el => el.addEventListener('change', () => markDirty(0)));
 $('tone').addEventListener('input', toneChanged);
 $('tone').addEventListener('change', () => markDirty(0));
 for (const id of ['orientation','rotation','crop','sharpen','coloured_lines','clean_background','margin']) $(id).addEventListener('change', () => markDirty(0));
@@ -175,3 +182,32 @@ $('downloads').addEventListener('click', event => { const r = $('downloads').get
 for (const id of ['download-png','download-pdf']) $(id).addEventListener('click', event => { if ($(id).classList.contains('disabled')) event.preventDefault(); else setTimeout(closeSave, 0); });
 document.querySelectorAll('input[name=media]').forEach(el => el.addEventListener('change', documentControls));
 downloads(false); toneChanged(); documentControls();
+
+// Correct the print size: compare the last page's intended size with what the ruler says.
+function lastExpected() {
+  if (!result || !result.content_mm) return null;
+  const [x, y] = result.content_mm;
+  return result.orientation === 'landscape' ? {across:y, along:x} : {across:x, along:y};
+}
+function showCorrection() {
+  const c = correction(), e = lastExpected();
+  $('correction-expected').textContent = e ? `Your last page should measure ${Math.round(e.across)} mm across and ${Math.round(e.along)} mm along the paper.` : 'Prepare a page first, then measure its print.';
+  $('save-correction').disabled = !e;
+  $('correction-status').textContent = c.across === 1 && c.along === 1 ? 'No correction yet.' : `Current correction: across ${Math.round(c.across * 1000) / 10}%, along ${Math.round(c.along * 1000) / 10}%.`;
+}
+$('save-correction').addEventListener('click', () => {
+  const e = lastExpected(), c = correction();
+  const across = Number($('measured-across').value), along = Number($('measured-along').value);
+  if (!e || !$('measured-across').reportValidity() || !$('measured-along').reportValidity() || !across || !along) return;
+  const next = {across:c.across * across / e.across, along:c.along * along / e.along};
+  if ([next.across, next.along].some(v => v < 0.5 || v > 1.5)) { $('correction-status').textContent = 'Those measurements are too different from the page to be right. Check them and try again.'; return; }
+  next.across = Math.round(next.across * 10000) / 10000; next.along = Math.round(next.along * 10000) / 10000;
+  localStorage.setItem('thermalprep.correction', JSON.stringify(next));
+  $('measured-across').value = ''; $('measured-along').value = '';
+  showCorrection(); $('correction-status').textContent += ' Saved. The page is being prepared again.'; markDirty(0);
+});
+$('reset-correction').addEventListener('click', () => { localStorage.removeItem('thermalprep.correction'); showCorrection(); markDirty(0); });
+document.getElementById('size-correction').addEventListener('toggle', showCorrection);
+document.addEventListener('preview-state', showCorrection);
+showCorrection();
+

@@ -79,6 +79,10 @@ class Settings:
     sharpen: bool = True
     clean_background: bool = False
     size: str = "fit"
+    position: str = "middle"
+    # Measured on this printer: printed size ÷ intended size, across the print head and along the paper.
+    across: float = 1.0
+    along: float = 1.0
 
     @classmethod
     def parse(cls, data, pages):
@@ -91,24 +95,25 @@ class Settings:
         for key in ("page", "dpi", "rotation", "threshold"):
             if type(values[key]) is not int:
                 raise ConversionError(f"Invalid {key}.")
-        for key in ("margin", "brightness", "contrast"):
+        for key in ("margin", "brightness", "contrast", "across", "along"):
             v = values[key]
             if type(v) not in (int, float) or not math.isfinite(v):
                 raise ConversionError(f"Invalid {key}.")
         for key in ("crop", "coloured_lines", "sharpen", "clean_background"):
             if type(values[key]) is not bool:
                 raise ConversionError(f"Invalid {key}.")
-        for key in ("paper", "orientation", "mode", "size"):
+        for key in ("paper", "orientation", "mode", "size", "position"):
             if type(values[key]) is not str:
                 raise ConversionError(f"Invalid {key}.")
         enums = {"dpi": (203, 300), "paper": PAPER_MM,
                  "orientation": ("auto", "portrait", "landscape"),
-                 "rotation": (0, 90, 180, 270), "mode": ("dither", "threshold"), "size": ("fit", "actual")}
+                 "rotation": (0, 90, 180, 270), "mode": ("dither", "threshold"), "size": ("fit", "actual"), "position": ("middle", "top")}
         for key, options in enums.items():
             if values[key] not in options:
                 raise ConversionError(f"Invalid {key}.")
         ranges = {"page": (1, pages), "threshold": (1, 254),
-                  "margin": (3, 25), "brightness": (0.6, 1.6), "contrast": (0.6, 1.8)}
+                  "margin": (3, 25), "brightness": (0.6, 1.6), "contrast": (0.6, 1.8),
+                  "across": (0.5, 1.5), "along": (0.5, 1.5)}
         for key, (low, high) in ranges.items():
             if not low <= values[key] <= high:
                 raise ConversionError(f"{key.capitalize()} must be between {low} and {high}.")
@@ -226,29 +231,39 @@ def prepare_image(original, settings):
     paper_w, paper_h = PAPER_MM[settings.paper]
     orientation = settings.orientation
     actual = settings.size == "actual"
+    m = settings.margin * 2
+
+    def factors(o):
+        # The driver turns sideways pages upright, so on a landscape page the page's width runs along the paper.
+        return (settings.across, settings.along) if o == "portrait" else (settings.along, settings.across)
+
+    def room(o):
+        # The page inside the border, in millimetres as they come out of this printer, for each page axis.
+        pw, ph = (paper_w, paper_h) if o == "portrait" else (paper_h, paper_w)
+        fx, fy = factors(o)
+        return (pw - m) * fx, (ph - m) * fy
+
     if actual:
         if source_dpi is None:
             warnings.append("This picture does not say how big it really is, so actual size treats it as a screen picture (96 pixels per inch).")
         per_mm = (source_dpi or SCREEN_DPI) / 25.4
         real_w, real_h = image.width / per_mm, image.height / per_mm
-        m = settings.margin * 2
-        fits_portrait = real_w <= paper_w - m and real_h <= paper_h - m
-        fits_landscape = real_w <= paper_h - m and real_h <= paper_w - m
+        fits_in = lambda o: real_w <= room(o)[0] + 1e-9 and real_h <= room(o)[1] + 1e-9
+        fits_portrait, fits_landscape = fits_in("portrait"), fits_in("landscape")
         if orientation == "auto":
             # Upright when it fits; sideways when only that fits, or when it fits neither way but is wider than tall.
             orientation = "portrait" if fits_portrait or (not fits_landscape and real_w <= real_h) else "landscape"
-        fits = fits_portrait if orientation == "portrait" else fits_landscape
-        if not fits:
+        if not fits_in(orientation):
             actual = False
-            room = (paper_w - m, paper_h - m) if orientation == "portrait" else (paper_h - m, paper_w - m)
+            space = room(orientation)
             drawing = (ink[0] / per_mm, ink[1] / per_mm)
             warnings.append(f"At actual size this is {drawing[0]:.0f} × {drawing[1]:.0f} mm, bigger than fits on A4 with a "
-                            f"{settings.margin:g} mm border ({room[0]:.0f} × {room[1]:.0f} mm), so it has been shrunk to fit.")
+                            f"{settings.margin:g} mm border ({space[0]:.0f} × {space[1]:.0f} mm), so it has been shrunk to fit.")
     if orientation == "auto":
-        m = settings.margin * 2
-        portrait = min((paper_w-m)/image.width, (paper_h-m)/image.height)
-        landscape = min((paper_h-m)/image.width, (paper_w-m)/image.height)
+        portrait = min(room("portrait")[0]/image.width, room("portrait")[1]/image.height)
+        landscape = min(room("landscape")[0]/image.width, room("landscape")[1]/image.height)
         orientation = "landscape" if landscape > portrait else "portrait"
+    fx, fy = factors(orientation)
     if orientation == "landscape":
         paper_w, paper_h = paper_h, paper_w
     width = round(paper_w / 25.4 * settings.dpi)
@@ -256,10 +271,13 @@ def prepare_image(original, settings):
     margin = round(settings.margin / 25.4 * settings.dpi)
     if actual:
         # Same physical size: source pixels per mm → printer pixels per mm (203 DPI on A4).
-        fit = (settings.dpi / 25.4) / per_mm
+        scale = (settings.dpi / 25.4) / per_mm
     else:
-        fit = min((width-2*margin)/image.width, (height-2*margin)/image.height)
-    size = (max(1, round(image.width*fit)), max(1, round(image.height*fit)))
+        scale = min((width-2*margin)*fx/image.width, (height-2*margin)*fy/image.height)
+    # Pre-stretch each direction by this printer's measured shrink (1.0 = unchanged).
+    sx, sy = scale / fx, scale / fy
+    size = (max(1, round(image.width*sx)), max(1, round(image.height*sy)))
+    fit = scale
     image = image.resize(size, Image.Resampling.LANCZOS)
     if settings.coloured_lines:
         r, g, b = image.split()
@@ -273,7 +291,13 @@ def prepare_image(original, settings):
     if settings.sharpen:
         grey = grey.filter(ImageFilter.UnsharpMask(radius=0.7, percent=90, threshold=3))
     page = Image.new("L", (width, height), 255)
-    page.paste(grey, ((width-grey.width)//2, (height-grey.height)//2))
+    if settings.position == "top":
+        # The top of the sheet as it comes out of the printer, just inside the border. The driver turns a
+        # sideways page upright by rotating it a quarter turn anticlockwise, so its right-hand edge becomes the top.
+        where = ((width-grey.width)//2, margin) if orientation == "portrait" else (width-margin-grey.width, (height-grey.height)//2)
+    else:
+        where = ((width-grey.width)//2, (height-grey.height)//2)
+    page.paste(grey, where)
     if settings.mode == "dither":
         mono = page.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
     else:
@@ -287,9 +311,10 @@ def prepare_image(original, settings):
         warnings.append("Very little of this page will print. Zoom in and check that the details are still present.")
     if coverage > 45:
         warnings.append("This page has heavy black coverage. Check that shaded components have not merged together.")
+    # Size as it should come out of the printer (after the correction).
     content_mm = [round(ink[0] * fit / settings.dpi * 25.4, 1), round(ink[1] * fit / settings.dpi * 25.4, 1)]
     return mono, {"width": width, "height": height, "dpi": settings.dpi, "content_mm": content_mm,
-                  "actual_size": actual,
+                  "actual_size": actual, "correction": [settings.across, settings.along],
                   "paper_mm": [paper_w, paper_h], "orientation": orientation,
                   "black_pixels": black, "coverage": round(coverage, 3),
                   "warnings": warnings, "settings": asdict(settings)}
