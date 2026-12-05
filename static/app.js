@@ -17,6 +17,7 @@ async function api(path, body, extra={}) {
   return data;
 }
 function lookValue() { return document.querySelector('input[name=look]:checked')?.value || 'diagram'; }
+function sizeValue() { return document.querySelector('input[name=size]:checked')?.value || 'fit'; }
 function setLook(value) { (document.querySelector(`input[name=look][value="${value}"]`) || document.querySelector('input[name=look][value="diagram"]')).checked = true; }
 function mediaValue() { return Number(document.querySelector('input[name=media]:checked')?.value || 101); }
 function setMedia(value) { (document.querySelector(`input[name=media][value="${value}"]`) || document.querySelector('input[name=media][value="101"]')).checked = true; }
@@ -35,7 +36,7 @@ function settings() {
   return {page:Number($('page').value), paper:'a4', dpi:203, orientation:$('orientation').value, rotation:Number($('rotation').value),
     crop:$('crop').checked, margin:Number($('margin').value), mode:$('mode').value, threshold:Number($('threshold').value),
     brightness:Number($('brightness').value), contrast:Number($('contrast').value), coloured_lines:$('coloured_lines').checked,
-    sharpen:$('sharpen').checked, clean_background:$('clean_background').checked};
+    sharpen:$('sharpen').checked, clean_background:$('clean_background').checked, size:sizeValue()};
 }
 
 // Friendly document name: "Screenshot_20261205_143957_com_android_chrome_Chrome.jpg" → "Screenshot · 5 Dec".
@@ -66,6 +67,10 @@ function documentControls() {
   $('prepared').hidden = !result || original; $('original').hidden = !result || !original;
   $('prepared').classList.toggle('outdated', dirty);
   const chip = PAPER[mediaValue()]; $('paper-chip-label').textContent = chip.chip; $('paper-open').setAttribute('aria-label', `Paper: ${chip.name}. Change paper`);
+  // How big it will come out, so the size can be checked before a sheet is used.
+  const mm = result && result.content_mm, shrunk = result && result.settings.size === 'actual' && !result.actual_size;
+  $('size-note').hidden = !mm;
+  if (mm) $('size-note').textContent = result.actual_size ? `Prints at actual size: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm on A4.` : shrunk ? `Too big for actual size, so shrunk to fit: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.` : `Fills the page: prints ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.`;
   $('guide-paper').textContent = loose() ? 'Load one A4 sheet, shiny side to the print head.' : 'Check the folded pack can feed freely.';
 }
 // Changes apply by themselves (the server prepares the page again).
@@ -130,6 +135,7 @@ $('page-next').addEventListener('click', () => goToPage(Number($('page').value) 
 $('page').addEventListener('change', () => goToPage(Number($('page').value) || 1));
 // Adjust
 document.querySelectorAll('input[name=look]').forEach(el => el.addEventListener('change', () => { const look = lookValue(); $('clean_background').checked = look !== 'photo'; $('sharpen').checked = true; toneChanged(); markDirty(0); }));
+document.querySelectorAll('input[name=size]').forEach(el => el.addEventListener('change', () => markDirty(0)));
 $('tone').addEventListener('input', toneChanged);
 $('tone').addEventListener('change', () => markDirty(0));
 for (const id of ['orientation','rotation','crop','sharpen','coloured_lines','clean_background','margin']) $(id).addEventListener('change', () => markDirty(0));

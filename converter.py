@@ -40,13 +40,20 @@ def inspect_upload(source, directory):
                     raise ConversionError("Choose an image under 40 megapixels.")
                 if getattr(image, "n_frames", 1) != 1:
                     raise ConversionError("Choose a still PNG image, not an animation.")
+                dpi = image.info.get("dpi")
                 image = ImageOps.exif_transpose(image)
+                before = image.width
                 image.thumbnail((RENDER_SIDE, RENDER_SIDE), Image.Resampling.LANCZOS)
                 # Transparent areas represent white paper, never black ink.
                 rgba = image.convert("RGBA")
                 background = Image.new("RGBA", rgba.size, "white")
                 background.alpha_composite(rgba)
-                background.convert("RGB").save(Path(directory) / "source.png")
+                # Record the real size (dots per inch after shrinking) only when the image says what it is.
+                extra = {}
+                if dpi and isinstance(dpi, tuple) and dpi[0] and float(dpi[0]) >= 1:
+                    scaled = float(dpi[0]) * image.width / before
+                    extra["dpi"] = (scaled, scaled)
+                background.convert("RGB").save(Path(directory) / "source.png", **extra)
         return 1, "image"
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError,
             Image.DecompressionBombWarning) as exc:
@@ -71,6 +78,7 @@ class Settings:
     coloured_lines: bool = False
     sharpen: bool = True
     clean_background: bool = False
+    size: str = "fit"
 
     @classmethod
     def parse(cls, data, pages):
@@ -90,12 +98,12 @@ class Settings:
         for key in ("crop", "coloured_lines", "sharpen", "clean_background"):
             if type(values[key]) is not bool:
                 raise ConversionError(f"Invalid {key}.")
-        for key in ("paper", "orientation", "mode"):
+        for key in ("paper", "orientation", "mode", "size"):
             if type(values[key]) is not str:
                 raise ConversionError(f"Invalid {key}.")
         enums = {"dpi": (203, 300), "paper": PAPER_MM,
                  "orientation": ("auto", "portrait", "landscape"),
-                 "rotation": (0, 90, 180, 270), "mode": ("dither", "threshold")}
+                 "rotation": (0, 90, 180, 270), "mode": ("dither", "threshold"), "size": ("fit", "actual")}
         for key, options in enums.items():
             if values[key] not in options:
                 raise ConversionError(f"Invalid {key}.")
@@ -148,7 +156,22 @@ def render_page(source, page, directory):
                      str(directory / "rendered")], 60)
         cache.write_text(str(page))
     with Image.open(image_path) as im:
-        return im.convert("RGB")
+        rendered = im.convert("RGB")
+    size = pdf_page_size_mm(source, page)
+    if size:
+        # pdftoppm -scale-to makes the longest side RENDER_SIDE pixels, whatever the page rotation.
+        dpi = max(rendered.size) / (max(size) / 25.4)
+        rendered.info["dpi"] = (dpi, dpi)
+    return rendered
+
+
+def pdf_page_size_mm(source, page):
+    """The page's real width and height in millimetres, from the PDF itself."""
+    info = run_poppler(["pdfinfo", "-f", str(page), "-l", str(page), str(source)], 15).decode("utf-8", errors="replace")
+    match = re.search(r"^Page\s+\d+\s+size:\s+([\d.]+)\s+x\s+([\d.]+)\s+pts", info, re.M) or re.search(r"^Page size:\s+([\d.]+)\s+x\s+([\d.]+)\s+pts", info, re.M)
+    if not match:
+        return None
+    return float(match[1]) / 72 * 25.4, float(match[2]) / 72 * 25.4
 
 
 PAPER_WINDOW = 29      # about 240 px at 1/8 scale: larger than a solid block, so blocks are not bleached
@@ -173,25 +196,54 @@ def clean_paper_background(grey):
     return _divide(grey, level).point(lambda v: 255 if v >= WHITE_FROM else v)
 
 
+SCREEN_DPI = 96   # assumed for pictures that do not say their real size
+
+
 def prepare_image(original, settings):
     image = original.convert("RGB")
     warnings = []
+    dpi = original.info.get("dpi")
+    source_dpi = float(dpi[0]) if isinstance(dpi, tuple) and dpi and dpi[0] and float(dpi[0]) >= 1 else None
     # Minimum channel retains bright saturated colours during white-margin detection.
     r, g, b = image.split()
     minimum = ImageChops.darker(ImageChops.darker(r, g), b)
     bounds = minimum.point(lambda p: 255 if p < 245 else 0).getbbox()
     if bounds is None:
         warnings.append("The source page appears blank or extremely faint. Check the original before printing.")
-    if settings.crop and bounds:
+    # Actual size: blank paper is not part of the drawing, so it is always trimmed (that never changes the scale).
+    if (settings.crop or settings.size == "actual") and bounds:
         pad = max(2, round(max(image.size) * 0.004))
         l, t, r, b = bounds
         image = image.crop((max(0, l-pad), max(0, t-pad),
                             min(image.width, r+pad), min(image.height, b+pad)))
+    # The drawing's own extent (without the small trim padding), for "Prints … mm" on screen.
+    ink = (bounds[2] - bounds[0], bounds[3] - bounds[1]) if bounds else image.size
     if settings.rotation:
         image = image.rotate(-settings.rotation, expand=True)
+        if settings.rotation in (90, 270):
+            ink = (ink[1], ink[0])
 
     paper_w, paper_h = PAPER_MM[settings.paper]
     orientation = settings.orientation
+    actual = settings.size == "actual"
+    if actual:
+        if source_dpi is None:
+            warnings.append("This picture does not say how big it really is, so actual size treats it as a screen picture (96 pixels per inch).")
+        per_mm = (source_dpi or SCREEN_DPI) / 25.4
+        real_w, real_h = image.width / per_mm, image.height / per_mm
+        m = settings.margin * 2
+        fits_portrait = real_w <= paper_w - m and real_h <= paper_h - m
+        fits_landscape = real_w <= paper_h - m and real_h <= paper_w - m
+        if orientation == "auto":
+            # Upright when it fits; sideways when only that fits, or when it fits neither way but is wider than tall.
+            orientation = "portrait" if fits_portrait or (not fits_landscape and real_w <= real_h) else "landscape"
+        fits = fits_portrait if orientation == "portrait" else fits_landscape
+        if not fits:
+            actual = False
+            room = (paper_w - m, paper_h - m) if orientation == "portrait" else (paper_h - m, paper_w - m)
+            drawing = (ink[0] / per_mm, ink[1] / per_mm)
+            warnings.append(f"At actual size this is {drawing[0]:.0f} × {drawing[1]:.0f} mm, bigger than fits on A4 with a "
+                            f"{settings.margin:g} mm border ({room[0]:.0f} × {room[1]:.0f} mm), so it has been shrunk to fit.")
     if orientation == "auto":
         m = settings.margin * 2
         portrait = min((paper_w-m)/image.width, (paper_h-m)/image.height)
@@ -202,7 +254,11 @@ def prepare_image(original, settings):
     width = round(paper_w / 25.4 * settings.dpi)
     height = round(paper_h / 25.4 * settings.dpi)
     margin = round(settings.margin / 25.4 * settings.dpi)
-    fit = min((width-2*margin)/image.width, (height-2*margin)/image.height)
+    if actual:
+        # Same physical size: source pixels per mm → printer pixels per mm (203 DPI on A4).
+        fit = (settings.dpi / 25.4) / per_mm
+    else:
+        fit = min((width-2*margin)/image.width, (height-2*margin)/image.height)
     size = (max(1, round(image.width*fit)), max(1, round(image.height*fit)))
     image = image.resize(size, Image.Resampling.LANCZOS)
     if settings.coloured_lines:
@@ -231,7 +287,9 @@ def prepare_image(original, settings):
         warnings.append("Very little of this page will print. Zoom in and check that the details are still present.")
     if coverage > 45:
         warnings.append("This page has heavy black coverage. Check that shaded components have not merged together.")
-    return mono, {"width": width, "height": height, "dpi": settings.dpi,
+    content_mm = [round(ink[0] * fit / settings.dpi * 25.4, 1), round(ink[1] * fit / settings.dpi * 25.4, 1)]
+    return mono, {"width": width, "height": height, "dpi": settings.dpi, "content_mm": content_mm,
+                  "actual_size": actual,
                   "paper_mm": [paper_w, paper_h], "orientation": orientation,
                   "black_pixels": black, "coverage": round(coverage, 3),
                   "warnings": warnings, "settings": asdict(settings)}

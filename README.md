@@ -1,4 +1,4 @@
-# Thermal Prep 1.4.0
+# Thermal Prep 1.4.1
 
 A local PDF/image preparation and experimental Rongta F11 Bluetooth printing app for a Raspberry Pi 5 running **Raspberry Pi OS 64-bit with a desktop**. Upload a PDF, JPG or PNG, inspect the automatically prepared preview, connect the F11, then print one page. PNG and PDF downloads remain available.
 
@@ -187,6 +187,16 @@ Sources accompanying the supplied research: [Rongta F11 support](https://rongtag
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Actual size (1.4.1)
+
+**Adjust → Size on A4** chooses **Fill A4** (the default: the drawing is enlarged or reduced to fill the sheet inside the white border) or **Actual size** (the drawing prints at its real size, centred on an A4 page at the printer's 203 DPI). The line beside Print says what will happen, e.g. "Prints at actual size: 83 × 52 mm on A4."
+
+- PDFs use the page size written in the PDF, so a KiCad *File → Print → Print to File* PDF at scale 1:1 prints at real size whatever paper size it was saved on.
+- JPG/PNG use the resolution stored in the picture. If there is none, actual size assumes a screen picture (96 pixels per inch) and says so; phone photos usually claim 72 DPI and will be far too big.
+- Blank paper around the drawing is always trimmed in actual size (this never changes the scale); the drawing is centred.
+- Anything bigger than A4 inside the border is shrunk to fit with a warning giving its real size, so Print asks before printing it.
+- Accuracy on paper depends on the F11's paper feed; across the head the printer is exact to a dot (0.125 mm). Check a ruler against the first print.
 
 ## One-screen interface (1.4.0)
 

@@ -205,6 +205,17 @@ try {
     eq(converts.at(-1).settings.page, 3);
     await layout(page, 'pages', W);
 
+    // ── Actual size: a KiCad-style A4 PDF with a 50 × 30 mm board prints at real size ──
+    await page.locator('#clear').click(); await page.locator('#dropzone').waitFor({state:'visible'});
+    await upload(page, 'board-50x30mm.pdf');
+    ok((await page.locator('#size-note').textContent()).startsWith('Fills the page: prints'));
+    await page.locator('#adjust').evaluate(el => el.open = true);
+    eq((await applied(page, converts, () => page.locator('.sizes .look').nth(1).click())).size, 'actual');
+    eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4.', 'outer edge 51.5 × 31.5 mm: 50 × 30 mm to the centre of a 1.5 mm line');
+    await layout(page, 'actual-size', W);
+    eq((await applied(page, converts, () => page.locator('.sizes .look').first().click())).size, 'fit');
+    await page.locator('#adjust').evaluate(el => el.open = false);
+
     // ── A page with quality warnings still needs "print it anyway" (the server requires it) ──
     await page.locator('#clear').click(); await page.locator('#dropzone').waitFor({state:'visible'});
     await upload(page, 'mostly-black.png');
