@@ -266,3 +266,6 @@ body:not(.has-document) .setup-bar,body:not(.has-document) .workspace{margin-inl
 #printer-panel .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 #printer-panel .row>button{padding-inline:12px}
 #pairing-value{width:120px}
+/* Size on A4: two choices in the same tile style as Looks like; the printed size sits under the paper line. */
+.looks.sizes{grid-template-columns:repeat(2,1fr)}
+.guide .size-note{margin:6px 0 0 36px}

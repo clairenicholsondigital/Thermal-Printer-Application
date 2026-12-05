@@ -30,6 +30,7 @@
 <label class="look"><input type="radio" name="look" value="diagram" checked><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l5-12 4 8 3-5 4 9z"/></svg><span>Drawings</span></label>
 <label class="look"><input type="radio" name="look" value="photo"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 6M15 9h.01"/></svg><span>Photo</span></label>
 </fieldset>
+<fieldset class="looks sizes"><legend>Size on A4</legend><label class="look"><input type="radio" name="size" value="fit" checked><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M8 21H3v-5"/></svg><span>Fill A4</span></label><label class="look"><input type="radio" name="size" value="actual"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18v8H3zM7 8v3M11 8v4M15 8v3M19 8v4"/></svg><span>Actual size</span></label></fieldset>
 <label class="tone">Lighter or darker<input id="tone" type="range" min="-3" max="3" step="1" value="0" aria-valuetext="Normal"><span class="tone-ends" aria-hidden="true"><span>Lighter</span><span>Darker</span></span></label>
 <input id="brightness" type="hidden" value="1"><input id="contrast" type="hidden" value="1"><input id="threshold" type="hidden" value="170"><input id="mode" type="hidden" value="dither"><input id="paper" type="hidden" value="a4"><input id="dpi" type="hidden" value="203">
 <details id="more"><summary>More options</summary><div class="fields">
@@ -45,7 +46,7 @@
 </div></details>
 </fieldset></details>
 </section>
-<section id="print-guide" class="guide" hidden aria-label="Before you print"><p class="guide-line"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h12v7H6zM12 9v9M8 14l4 4 4-4M4 22h16"/></svg><span id="guide-paper">Load one A4 sheet, shiny side to the print head.</span></p>
+<section id="print-guide" class="guide" hidden aria-label="Before you print"><p class="guide-line"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h12v7H6zM12 9v9M8 14l4 4 4-4M4 22h16"/></svg><span id="guide-paper">Load one A4 sheet, shiny side to the print head.</span></p><p id="size-note" class="hint size-note" hidden></p>
 <div id="warnings" class="heavy-note" hidden></div>
 <div id="heavy-note" class="heavy-note" hidden><p id="heavy-text">This page is very detailed and may print squashed.</p><button id="heavy-clean" class="secondary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1M15 4v4M9 10v4M17 16v4"/></svg>Make it lighter</button></div></section>
 <div id="print-bar" hidden><button id="print-page" class="primary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9V3h12v6M6 17H3V9h18v8h-3M6 13h12v8H6z"/></svg><span id="print-label">Print</span></button><p id="print-requirements" class="hint" hidden></p></div>
