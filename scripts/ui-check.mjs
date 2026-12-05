@@ -35,13 +35,15 @@ function printer() {
     last_print:null, paper_check:null, config_warning:null, readiness:null};
   const log = [];
   let n = 0;
+  // Changes made by the test are numbered; a status reply records the newest change it includes.
+  const sync = {changed:0, served:0};
   const id = () => 'task' + (++n).toString().padStart(4, '0');
-  return {s, log,
+  return {s, log, sync,
     handle(pathname, body) {
       log.push({path:pathname, body});
       const active = s.task && s.task.status === 'running';
       const fail = text => ({status:400, json:{error:text}});
-      if (pathname === '/api/printer/status') return {json:s};
+      if (pathname === '/api/printer/status') { sync.served = sync.changed; return {json:s}; }
       if (pathname === '/api/printer/config') { if (active) return fail('Wait for the current printer operation to finish before changing its settings.'); s.config = {...s.config, ...body}; return {json:s}; }
       if (pathname === '/api/printer/cancel') { if (active) s.task.status = 'cancelled'; return {json:s}; }
       if (pathname === '/api/printer/answer') { s.prompt = null; return {json:{ok:true}}; }
@@ -100,11 +102,17 @@ async function open({width, height, touch}) {
     const r = u.handle(url.pathname, body); await route.fulfill({status:r.status || 200, contentType:'application/json', body:JSON.stringify(r.json)});
   });
   page.on('request', r => { if (r.url().endsWith('/api/convert')) converts.push(JSON.parse(r.postData())); });
+  page.printerSync = p.sync;
   await page.goto(BASE + '/');
   return {context, page, errors, p, u, converts};
 }
 // Wait for the screen's next printer-status poll to arrive and be drawn (not a fixed delay).
-const settle = async page => { await page.waitForResponse(r => r.url().endsWith('/api/printer/status'), {timeout:10000}); await page.waitForTimeout(150); };
+// Wait until the screen has received a status reply that includes every change made so far, then let it draw.
+const settle = async page => {
+  const sync = page.printerSync, target = ++sync.changed, deadline = Date.now() + 12000;
+  while (sync.served < target) { if (Date.now() > deadline) throw new Error('no status reply after the change'); await page.waitForTimeout(50); }
+  await page.waitForTimeout(200);
+};
 async function layout(page, name, width) {
   ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), `${name} overflows at ${width}`);
   const clipped = await page.evaluate(() => [...document.querySelectorAll('.chip-text>span,button,.button-link,#filename')].filter(e => e.checkVisibility() && e.scrollWidth > e.clientWidth + 1 && !e.matches('#filename')).map(e => e.textContent.trim()));
@@ -211,30 +219,55 @@ try {
     ok((await page.locator('#size-note').textContent()).startsWith('Fills the page: prints'));
     await page.locator('#adjust').evaluate(el => el.open = true);
     eq((await applied(page, converts, () => page.locator('.sizes').first().locator('.look').nth(1).click())).size, 'actual');
-    eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4.', 'outer edge 51.5 × 31.5 mm: 50 × 30 mm to the centre of a 1.5 mm line');
+    eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4 (standard F11 setting).', 'outer edge 51.5 × 31.5 mm: 50 × 30 mm to the centre of a 1.5 mm line');
     await layout(page, 'actual-size', W);
     // Top of the sheet: same size, different place.
     eq((await applied(page, converts, () => page.locator('.sizes').nth(1).locator('.look').nth(1).click())).position, 'top');
-    eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4.');
-    // Correct the print size from a ruler measurement (this printer came out about 95% across and 80% along).
+    eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4 (standard F11 setting).');
+    // The standard F11 setting applies until this printer is measured.
+    eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4 (standard F11 setting).');
     await page.locator('#adjust').evaluate(el => el.open = false);
     await page.locator('#help-open').click(); await page.locator('#size-correction').evaluate(el => el.open = true);
+    eq(await page.locator('#correction-status').textContent(), 'Standard F11 setting: across 95.3%, along 88%. Print the size check sheet to fine-tune it for this printer.');
+    ok(await page.locator('#reset-correction').isHidden());
+    // Correct from the last page: 52 × 32 mm came out 49 × 33.
     eq(await page.locator('#correction-expected').textContent(), 'Your last page should measure 52 mm across and 32 mm along the paper.');
-    eq(await page.locator('#correction-status').textContent(), 'No correction yet.');
-    await page.locator('#measured-across').fill('49'); await page.locator('#measured-along').fill('25.5');
+    await page.locator('#measured-across').fill('49'); await page.locator('#measured-along').fill('33');
     await layout(page, 'size-correction', W);
     const corrected = await applied(page, converts, () => page.locator('#save-correction').click());
-    ok(Math.abs(corrected.across - 49 / 51.5) < 0.01 && Math.abs(corrected.along - 25.5 / 31.5) < 0.01, `correction ${corrected.across} ${corrected.along}`);
-    ok((await page.locator('#correction-status').textContent()).startsWith('Current correction: across 95'));
+    ok(Math.abs(corrected.across - 0.9529 * 49 / 51.5) < 0.005 && Math.abs(corrected.along - 0.88 * 33 / 31.5) < 0.005, `correction ${corrected.across} ${corrected.along}`);
+    ok((await page.locator('#correction-status').textContent()).startsWith('Correction for this printer: across 90.'));
     await page.keyboard.press('Escape');
     eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4 (corrected for this printer).');
+    // The size check sheet: two exact lines, opened at actual size; measured lines refine the correction.
     await page.locator('#help-open').click(); await page.locator('#size-correction').evaluate(el => el.open = true);
-    eq((await applied(page, converts, () => page.locator('#reset-correction').click())).across, 1);
-    eq(await page.locator('#correction-status').textContent(), 'No correction yet.');
+    await page.locator('#size-check').click(); await page.waitForFunction(() => document.getElementById('filename').textContent === 'Size check sheet');
+    await page.waitForFunction(() => !document.getElementById('settings').disabled && !document.getElementById('prepared').hidden);
+    eq([converts.at(-1).settings.size, converts.at(-1).settings.mode], ['actual', 'threshold']);
+    ok((await page.locator('#size-note').textContent()).startsWith('Prints at actual size:'));
+    await layout(page, 'size-check-sheet', W);
+    await page.locator('#help-open').click(); await page.locator('#size-correction').evaluate(el => el.open = true);
+    eq(await page.locator('#correction-expected').textContent(), 'On the size check sheet, measure the line across (0 to 17, should be 170 mm) and the line along the paper (0 to 18, should be 180 mm).');
+    const sheetSettings = converts.at(-1).settings;
+    await page.locator('#measured-across').fill('168'); await page.locator('#measured-along').fill('183');
+    const refined = await applied(page, converts, () => page.locator('#save-correction').click());
+    ok(Math.abs(refined.across - sheetSettings.across * 168 / 170) < 0.001 && Math.abs(refined.along - sheetSettings.along * 183 / 180) < 0.001, `refined ${refined.across} ${refined.along}`);
+    // Kept on the Pi: still there after the app reloads.
+    await page.reload(); await page.waitForFunction(() => document.getElementById('correction-status').textContent !== '');
+    ok((await page.locator('#correction-status').textContent()).startsWith('Correction for this printer'));
+    await page.locator('#help-open').click(); await page.locator('#size-correction').evaluate(el => el.open = true);
+    await page.locator('#reset-correction').click(); await page.waitForFunction(() => document.getElementById('correction-status').textContent.startsWith('Standard F11 setting'));
     await page.keyboard.press('Escape');
+    // A correction saved in the browser by 1.4.2 moves onto the Pi once.
+    await page.evaluate(() => localStorage.setItem('thermalprep.correction', JSON.stringify({across:0.95, along:0.88})));
+    await page.reload(); await page.waitForFunction(() => document.getElementById('correction-status').textContent.startsWith('Correction for this printer'));
+    eq(await page.evaluate(() => localStorage.getItem('thermalprep.correction')), null);
+    await page.evaluate(() => api('/api/size-correction', JSON.stringify({reset:true}), {'Content-Type':'application/json'}));
+    await page.reload(); await settle(page);
+    await upload(page, 'board-50x30mm.pdf');
+    // After the app reloads, a new document starts as Fill A4, Middle, with the standard correction.
+    eq([converts.at(-1).settings.size, converts.at(-1).settings.position, converts.at(-1).settings.along], ['fit', 'middle', 0.88]);
     await page.locator('#adjust').evaluate(el => el.open = true);
-    eq((await applied(page, converts, () => page.locator('.sizes').nth(1).locator('.look').first().click())).position, 'middle');
-    eq((await applied(page, converts, () => page.locator('.sizes').first().locator('.look').first().click())).size, 'fit');
     await page.locator('#adjust').evaluate(el => el.open = false);
 
     // ── A page with quality warnings still needs "print it anyway" (the server requires it) ──

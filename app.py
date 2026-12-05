@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A loopback-only PDF preparation and explicit Bluetooth printing app."""
 import argparse
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -13,7 +14,8 @@ import time
 from urllib.parse import unquote, urlsplit
 import uuid
 
-from converter import ConversionError, Settings, export_result, inspect_upload, render_page
+from converter import (ConversionError, Settings, export_result, inspect_upload, render_page,
+                       STANDARD_CORRECTION, size_check_pdf)
 from PIL import Image
 from bluetooth_link import PrinterError
 from printer_driver import test_page
@@ -117,6 +119,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_response(self.server.updates.public())
         if path == "/api/printer/status":
             return self.json_response(self.server.printer.state())
+        if path == "/api/size-correction":
+            return self.json_response(self.size_correction())
         if path == "/api/printer/diagnostics":
             return self.send_bytes(json.dumps(self.server.printer.diagnostics(),indent=2).encode(),download="thermal-prep-diagnostics.json")
         if path == "/api/printer/test-page.png":
@@ -174,7 +178,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(str(exc))
         if path.startswith("/api/printer/"):
             return self.printer_request(path)
-        if path not in ("/api/upload", "/api/convert", "/api/reset"):
+        if path == "/api/size-correction":
+            try:
+                data = json.loads(self.read_body(1024))
+                return self.json_response(self.save_size_correction(data))
+            except (ValueError, TypeError) as exc:
+                return self.error(str(exc))
+        if path not in ("/api/upload", "/api/convert", "/api/reset", "/api/size-check"):
             return self.error("Not found.", 404)
         # Serialise expensive work and limit peak memory on a Pi.
         if not self.server.lock.acquire(blocking=False):
@@ -183,20 +193,23 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/reset":
                 self.remove_job()
                 return self.json_response({"ok": True})
-            if path == "/api/upload":
-                body = self.read_body(MAX_UPLOAD)
+            if path in ("/api/upload", "/api/size-check"):
+                body = self.read_body(MAX_UPLOAD) if path == "/api/upload" else b""   # the size check sheet needs no upload
                 identifier = uuid.uuid4().hex
                 directory = Path(self.server.temp.name) / identifier
                 directory.mkdir()
                 try:
                     source = directory / "source.pdf"
-                    source.write_bytes(body)
+                    if path == "/api/size-check":
+                        size_check_pdf(source)   # generated here, so its sizes are exact
+                    else:
+                        source.write_bytes(body)
                     pages, source_kind = inspect_upload(source, directory)
                 except Exception:
                     shutil.rmtree(directory)
                     raise
                 self.remove_job()
-                name = Path(unquote(self.headers.get("X-Filename", "document.pdf"))).name[:150]
+                name = "Size check sheet.pdf" if path == "/api/size-check" else Path(unquote(self.headers.get("X-Filename", "document.pdf"))).name[:150]
                 self.server.job = {"id": identifier, "dir": directory, "pages": pages,
                                    "name": name, "kind": source_kind, "results": []}
                 return self.json_response({"id": identifier, "pages": pages, "name": name, "kind": source_kind})
@@ -232,6 +245,36 @@ class Handler(BaseHTTPRequestHandler):
             self.error("Conversion failed. Check available disk space and try a different PDF.", 500)
         finally:
             self.server.lock.release()
+
+    def correction_path(self):
+        return self.server.printer.config_path.with_name("size-correction.json")
+
+    def size_correction(self):
+        """This printer's measured size correction, or the standard F11 one. Kept on the Pi, beside the printer settings."""
+        try:
+            saved = json.loads(self.correction_path().read_text())
+            if all(type(saved.get(k)) in (int, float) and 0.5 <= saved[k] <= 1.5 for k in ("across", "along")):
+                return {"across": saved["across"], "along": saved["along"], "saved": True, "standard": STANDARD_CORRECTION}
+        except (OSError, ValueError, AttributeError):
+            pass
+        return {**STANDARD_CORRECTION, "saved": False, "standard": STANDARD_CORRECTION}
+
+    def save_size_correction(self, data):
+        if not isinstance(data, dict):
+            raise ValueError("Invalid size correction.")
+        path = self.correction_path()
+        if data.get("reset") is True:
+            path.unlink(missing_ok=True)
+            return self.size_correction()
+        values = {}
+        for key in ("across", "along"):
+            v = data.get(key)
+            if type(v) not in (int, float) or not 0.5 <= v <= 1.5:
+                raise ValueError("Those measurements are too different from the page to be right.")
+            values[key] = round(float(v), 4)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp"); tmp.write_text(json.dumps(values)); os.replace(tmp, path)
+        return self.size_correction()
 
     def remove_job(self):
         if self.server.job:
