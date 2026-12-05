@@ -210,10 +210,31 @@ try {
     await upload(page, 'board-50x30mm.pdf');
     ok((await page.locator('#size-note').textContent()).startsWith('Fills the page: prints'));
     await page.locator('#adjust').evaluate(el => el.open = true);
-    eq((await applied(page, converts, () => page.locator('.sizes .look').nth(1).click())).size, 'actual');
+    eq((await applied(page, converts, () => page.locator('.sizes').first().locator('.look').nth(1).click())).size, 'actual');
     eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4.', 'outer edge 51.5 × 31.5 mm: 50 × 30 mm to the centre of a 1.5 mm line');
     await layout(page, 'actual-size', W);
-    eq((await applied(page, converts, () => page.locator('.sizes .look').first().click())).size, 'fit');
+    // Top of the sheet: same size, different place.
+    eq((await applied(page, converts, () => page.locator('.sizes').nth(1).locator('.look').nth(1).click())).position, 'top');
+    eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4.');
+    // Correct the print size from a ruler measurement (this printer came out about 95% across and 80% along).
+    await page.locator('#adjust').evaluate(el => el.open = false);
+    await page.locator('#help-open').click(); await page.locator('#size-correction').evaluate(el => el.open = true);
+    eq(await page.locator('#correction-expected').textContent(), 'Your last page should measure 52 mm across and 32 mm along the paper.');
+    eq(await page.locator('#correction-status').textContent(), 'No correction yet.');
+    await page.locator('#measured-across').fill('49'); await page.locator('#measured-along').fill('25.5');
+    await layout(page, 'size-correction', W);
+    const corrected = await applied(page, converts, () => page.locator('#save-correction').click());
+    ok(Math.abs(corrected.across - 49 / 51.5) < 0.01 && Math.abs(corrected.along - 25.5 / 31.5) < 0.01, `correction ${corrected.across} ${corrected.along}`);
+    ok((await page.locator('#correction-status').textContent()).startsWith('Current correction: across 95'));
+    await page.keyboard.press('Escape');
+    eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4 (corrected for this printer).');
+    await page.locator('#help-open').click(); await page.locator('#size-correction').evaluate(el => el.open = true);
+    eq((await applied(page, converts, () => page.locator('#reset-correction').click())).across, 1);
+    eq(await page.locator('#correction-status').textContent(), 'No correction yet.');
+    await page.keyboard.press('Escape');
+    await page.locator('#adjust').evaluate(el => el.open = true);
+    eq((await applied(page, converts, () => page.locator('.sizes').nth(1).locator('.look').first().click())).position, 'middle');
+    eq((await applied(page, converts, () => page.locator('.sizes').first().locator('.look').first().click())).size, 'fit');
     await page.locator('#adjust').evaluate(el => el.open = false);
 
     // ── A page with quality warnings still needs "print it anyway" (the server requires it) ──

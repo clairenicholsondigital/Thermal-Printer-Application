@@ -93,6 +93,59 @@ class ActualSizeTests(unittest.TestCase):
         self.assertTrue(any('96 pixels per inch' in w for w in meta['warnings']))
         self.assertDots(black_box(mono)[0], 378 / 96 * 25.4)
 
+    def box(self, mono):
+        return mono.convert('L').point(lambda v: 255 if v < 128 else 0).getbbox()
+
+    def test_measured_correction_pre_stretches_each_direction(self):
+        # Dad's printer: 100 × 50 mm came out 95 × 40 mm (across × along).
+        mono, meta = self.prepare(self.pdf(A4, 50, 30), size='actual', across=0.95, along=0.8)
+        w, h = black_box(mono)
+        self.assertDots(w, 50 / 0.95); self.assertDots(h, 30 / 0.8)
+        self.assertEqual(meta['orientation'], 'portrait'); self.assertEqual(meta['correction'], [0.95, 0.8])
+        self.assertAlmostEqual(meta['content_mm'][0], 50, delta=0.5); self.assertAlmostEqual(meta['content_mm'][1], 30, delta=0.5)
+
+    def test_correction_follows_the_driver_turning_sideways_pages(self):
+        # Sideways, the page's width runs along the paper, so "along" applies to it.
+        mono, meta = self.prepare(self.pdf(A3, 200, 60), size='actual', across=0.95, along=0.8)
+        self.assertEqual(meta['orientation'], 'landscape'); self.assertTrue(meta['actual_size'])
+        w, h = black_box(mono)
+        self.assertDots(w, 200 / 0.8, 4); self.assertDots(h, 60 / 0.95)
+
+    def test_no_correction_is_byte_identical(self):
+        original = self.pdf(A4, 50, 30)
+        for size in ('fit', 'actual'):
+            plain, _ = self.prepare(original, size=size)
+            ones, _ = self.prepare(original, size=size, across=1, along=1.0)
+            self.assertEqual(plain.tobytes(), ones.tobytes())
+
+    def test_fill_a4_with_correction_keeps_the_shape(self):
+        mono, meta = self.prepare(self.pdf(A4, 50, 30), across=0.95, along=0.8)
+        w, h = black_box(mono)
+        fx, fy = (0.95, 0.8) if meta['orientation'] == 'portrait' else (0.8, 0.95)
+        self.assertAlmostEqual((w * fx) / (h * fy), 50 / 30, delta=0.02)  # as printed: same shape as drawn
+
+    def test_top_places_the_drawing_at_the_top_without_changing_its_size(self):
+        original = self.pdf(A4, 50, 30)
+        middle, _ = self.prepare(original, size='actual')
+        top, meta = self.prepare(original, size='actual', position='top')
+        self.assertEqual(black_box(top), black_box(middle))
+        border = round(8 * DOTS_PER_MM)
+        self.assertLessEqual(abs(self.box(top)[1] - border), 25, self.box(top))
+        self.assertGreater(self.box(middle)[1], 900)
+
+    def test_top_on_a_sideways_page_is_the_edge_that_prints_first(self):
+        mono, meta = self.prepare(self.pdf(A3, 200, 60), size='actual', position='top')
+        self.assertEqual(meta['orientation'], 'landscape')
+        border = round(8 * DOTS_PER_MM)
+        self.assertLessEqual(abs((mono.width - self.box(mono)[2]) - border), 25)
+        turned = mono.transpose(Image.Transpose.ROTATE_90)  # what printer_driver.py sends
+        self.assertLessEqual(abs(self.box(turned)[1] - border), 25)
+
+    def test_correction_and_position_are_checked(self):
+        for bad in ({'across': 0.2}, {'along': 2}, {'across': 'x'}, {'position': 'bottom'}):
+            with self.assertRaises(converter.ConversionError):
+                converter.Settings.parse(bad, 1)
+
     def test_size_must_be_fit_or_actual(self):
         with self.assertRaises(converter.ConversionError):
             converter.Settings.parse({'size': 'huge'}, 1)

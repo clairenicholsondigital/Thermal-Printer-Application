@@ -1,4 +1,4 @@
-# Thermal Prep 1.4.1
+# Thermal Prep 1.4.2
 
 A local PDF/image preparation and experimental Rongta F11 Bluetooth printing app for a Raspberry Pi 5 running **Raspberry Pi OS 64-bit with a desktop**. Upload a PDF, JPG or PNG, inspect the automatically prepared preview, connect the F11, then print one page. PNG and PDF downloads remain available.
 
@@ -187,6 +187,15 @@ Sources accompanying the supplied research: [Rongta F11 support](https://rongtag
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Size correction and Top placement (1.4.2)
+
+The first actual-size print of a 100 × 50 mm board measured 95 × 40 mm. About 5% across matches the Rongta driver fitting the 1,678-dot A4 width into the head's 1,599 dots; the rest along the paper is this printer's paper feed. Rather than guess, the app is corrected from a ruler:
+
+- **Help → Correct the print size** shows what the last page should measure ("100 mm across and 50 mm along the paper"). Enter what the ruler says and **Save correction**. Every later print, in Actual size and Fill A4, is pre-stretched in each direction, so sizes are right and circles stay round. **Reset** removes it. The correction is kept in the Pi's browser storage.
+- With no correction the prepared page is byte-for-byte the same as before.
+- Sideways pages are turned upright by the driver, so their width runs along the paper; the correction follows that.
+- **Adjust → Place it on the sheet: Middle / Top.** Top puts the drawing just inside the border at the end of the sheet that comes out first. Its size never changes.
 
 ## Actual size (1.4.1)
 
