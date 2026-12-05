@@ -1,163 +1,263 @@
 'use strict';
-// Printing is always an explicit click. Polling only reads status.
+// Printing is always an explicit click. Polling only reads status. The server enforces every rule:
+// Print needs confirmed:true (and an acknowledgement when the page has quality warnings); after a print
+// the paper must be confirmed before the next one; nothing is ever resent automatically.
 (() => {
-  const controls = {address:'printer-address',channel:'printer-channel',media:'printer-media',density:'printer-density',print_mode:'printer-mode',chunk_size:'printer-chunk',pause_ms:'printer-pause'};
-  let state = null, initialised = false, pending = false, reachable = false, questionId = null, timer = null, notice = null;
-  const operationButtons = ['scan-printers','refresh-printer','pair-printer','connect-printer','disconnect-printer','save-printer','print-test','print-page','check-page','check-test'];
-  const config = () => Object.fromEntries(Object.entries(controls).map(([key,id])=>[key,key==='address'?$(id).value.trim().toUpperCase():Number($(id).value)]));
-  const error = text => {$('printer-error').textContent=text;$('printer-error').hidden=!text;};
-  const post = (path,data) => api('/api/printer/'+path,JSON.stringify(data),{'Content-Type':'application/json'});
-  function requestId() {return Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');}
-  function render() {
-    const running = appUpdating || pending || !!(state && state.task && state.task.status==='running');
-    const connected = reachable && !!(state && state.connection.connected);
-    const selected = config();
-    $('quality-summary').textContent=`${{1:'Light',8:'Moderate',15:'Dark'}[selected.density]} density (${selected.density}) · ${selected.media===101?'loose A4 sheet':'folded A4 paper'} · settings saved when you connect or print.`;
-    const matches = connected && state.connection.address===selected.address && state.connection.channel===selected.channel;
-    const checked = state && state.readiness;
-    const matching = checked && result && !dirty && !busy && checked.preview_sha256===result.preview_sha256 && Object.keys(selected).every(key=>selected[key]===checked.config[key]);
-    $('readiness-message').textContent=checked
-      ? `${matching?'This page':'A test or earlier page'} passed driver and Bluetooth checks. No print data sent. ${checked.bytes.toLocaleString()} bytes; allow at least ${Math.ceil(checked.minimum_seconds)} seconds for transfer. Physical printing still needs one explicit test.`
-      : 'Run a check before your first Pi trial: the real driver and Bluetooth are tested without sending print data or feeding paper.';
-    const ready = reachable && state && state.driver.ready;
-    for(const id of operationButtons)$(id).disabled=running || !reachable;
-    for(const id of Object.values(controls))$(id).disabled=running;
-    $('printer-device').disabled=running;
-    $('disconnect-printer').disabled=running || !connected;
-    $('connect-printer').disabled=running || !reachable || matches;
-    $('check-page').disabled=running || !!(state && state.paper_check) || !ready || !job || !result || dirty || busy || !result.black_pixels;
-    $('check-test').disabled=running || !!(state && state.paper_check) || !ready;
-    $('print-test').disabled=running || !ready || !!(state && state.paper_check);
-    $('connect-printer').textContent=matches?'F11 connected':'Connect F11';
-    $('print-page').textContent=running && state && state.task && state.task.kind==='print'?'Printing…':'Print';
-    let reason = 'The app connects to the Rongta F11 automatically for each print.';
-    if(!reachable)reason='Waiting for the local app. Printing is unavailable until status is known.';
-    else if(state && !state.driver.ready)reason=state.driver.message;
-    else if(ready && (!job || !result))reason='You can print the test pattern now. Upload a PDF to prepare your own page.';
-    else if(ready && (dirty || busy))reason='Update the page preview successfully before printing it.';
-    else if(ready && (result.dpi!==203 || result.settings.paper!=='a4'))reason='Select A4 at 203 DPI and update the preview before printing on the F11.';
-    else if(ready && !result.black_pixels)reason='The prepared page is blank. Adjust the preview before printing.';
-    else if(ready)reason=`Prints selected page ${result.settings.page} once. ${result.orientation==='landscape'?'Landscape artwork is rotated to feed through the A4 print head.':'Load the matching paper before printing.'}`;
-    $('print-requirements').textContent=reason;
-    $('print-page').disabled=running || !!(state && state.paper_check) || !ready || !job || !result || dirty || busy || (result.dpi!==203 || result.settings.paper!=='a4') || !result.black_pixels;
-    $('connection-badge').textContent=!reachable?'Status unavailable':connected?'Connected via Bluetooth':'Connects when you print';
-    $('connection-badge').classList.toggle('connected',connected);
-    if(!state)return;
-    $('config-warning').hidden=!state.config_warning;
-    $('config-warning').textContent=state.config_warning || '';
-    $('paper-check').hidden=!state.paper_check;
-    $('paper-ready').disabled=running;
-    $('paper-check-message').textContent=state.paper_check && state.paper_check.status==='uncertain'
-      ? 'Printing may have been interrupted. Let buffered printing finish, switch the F11 off and on, then load a fresh sheet. Confirm only when these steps are complete.'
-      : 'Check that the previous print has finished, remove it and load the next sheet before printing again.';
-    $('driver-status').textContent=state.driver.message;
-    $('driver-status').classList.toggle('available',state.driver.ready);
-    const device=state.discovery.devices.find(d=>d.address.toUpperCase()===selected.address);
-    $('paired-status').textContent=device?`${device.name}: ${device.paired?'paired':'not paired'}${device.trusted?', remembered':''}.`:'Your saved F11 address is selected. Connect F11 handles pairing if needed.';
-    const task=state.task;
-    $('printer-message').textContent=(state.pairing_display || notice || (task && task.message) || 'No printer operation is running.') + (state.connection.last_error?' Connection: '+state.connection.last_error:'');
-    $('printer-message').classList.toggle('failed',!notice && !!(task && task.status==='failed'));
-    $('transfer-row').hidden=!(task && task.status==='running');
-    if(task && task.total){$('transfer-progress').max=task.total;$('transfer-progress').value=task.sent;}
-    else $('transfer-progress').removeAttribute('value');
-    $('cancel-printer').disabled=pending;
-    const q=state.prompt;
-    $('pairing-question').hidden=!q;
-    if(q){
-      if(q.id!==questionId){$('pairing-value').value='';questionId=q.id;}
-      $('pairing-message').textContent=q.message;
-      $('pairing-value').hidden=q.kind==='confirm';
-      $('pairing-value').maxLength=q.kind==='passkey'?6:16;
-      $('pairing-value').inputMode=q.kind==='passkey'?'numeric':'text';
-      $('pairing-submit').textContent=q.kind==='confirm'?'Confirm code':q.kind==='passkey'?'Submit passkey':'Submit PIN';
-    } else {questionId=null;$('pairing-value').value='';}
-    $('pairing-submit').disabled=pending;$('pairing-reject').disabled=pending;
-    $('print-outcome').hidden=!state.last_print || running;
-    const descriptions={unconfirmed:'A completed transfer only means the bytes were sent. Check the actual paper.',visible:'Printed — confirmed by you. Load the next sheet and confirm paper is ready.',blank:'Recorded: blank sheet. Check the thermal side and paper feed, then download diagnostics. The Bluetooth printing issue is still unresolved.', 'no-response':'Recorded: no response. Check paper, printer state and connection, then download diagnostics.',distorted:'Recorded: distorted output. Check paper size and feed settings, then download diagnostics.'};
-    if(state.last_print)$('outcome-message').textContent=descriptions[state.last_print.outcome];
-    for(const button of document.querySelectorAll('[data-outcome]')){button.disabled=running;button.classList.toggle('selected',!!state.last_print && button.dataset.outcome===state.last_print.outcome);}
+  let state = null, initialised = false, pending = false, reachable = false, questionId = null, timer = null, notice = '';
+  // After "Back" on a recorded answer, show the answer buttons again until a new one is chosen.
+  let choosingAgain = false, shownFailure = null;
+  const operationButtons = ['scan-printers','refresh-printer','pair-printer','connect-printer','disconnect-printer','print-test','check-page','check-test'];
+  const config = () => ({address:$('printer-address').value.trim().toUpperCase(), channel:Number($('printer-channel').value), media:mediaValue(),
+    density:Number($('printer-density').value), print_mode:Number($('printer-mode').value), chunk_size:Number($('printer-chunk').value), pause_ms:Number($('printer-pause').value)});
+  const post = (path, data) => api('/api/printer/' + path, JSON.stringify(data), {'Content-Type':'application/json'});
+  const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+  const showError = text => { $('error').textContent = text; $('error').hidden = !text; };
+
+  // Server messages in plain words. Anything not listed is shown as the server wrote it.
+  const PLAIN = [
+    [/^Starting…$/, 'Starting…'],
+    [/^(Connecting to the Rongta F11 for this page…|Opening a Bluetooth serial connection…)$/, 'Connecting to the printer…'],
+    [/^Sending printer data over Bluetooth\./, 'Sending to printer…'],
+    [/^F11 connected\./, 'Printer connected.'],
+    [/^Printer setup refreshed\.$/, ''],
+    [/^Scan complete\./, 'Search finished. Choose your printer.'],
+    [/^Printer paired and remembered\./, 'Printer paired.'],
+    [/^Printer connection closed\./, 'Printer disconnected.'],
+    [/^Data sent\. Check the paper/, ''],
+    [/^Checks passed:/, 'Check passed: the printer and this page are ready. Nothing was printed.'],
+  ];
+  function plain(text) {
+    if (!text) return '';
+    for (const [pattern, words] of PLAIN) if (pattern.test(text)) return words;
+    return text.replace(/ No automatic retry or mid-page resume\..*$/, '').replace(/power-cycle the F11/g, 'turn the F11 off and on');
   }
+  function running() { return appUpdating || pending || !!(state && state.task && state.task.status === 'running'); }
+  function printTask() { return state && state.task && ['print','test'].includes(state.task.kind) ? state.task : null; }
+
+  function printerLabel() {
+    if (!reachable) return 'Unavailable';
+    if (state.task && state.task.status === 'running' && ['setup','connect','pair'].includes(state.task.kind)) return 'Connecting…';
+    if (state.task && state.task.status === 'running' && state.task.kind === 'scan') return 'Searching…';
+    if (!state.driver.ready) return 'Needs setup';
+    if (state.connection.connected) return 'Connected';
+    const device = state.discovery.devices.find(d => d.address.toUpperCase() === config().address);
+    if (device && !device.paired) return 'Not paired';
+    return config().address ? 'Ready' : 'Choose';
+  }
+
+  // After printing: Printing… (the server is still waiting for the page to come out) → How did it come out?
+  const AFTER = {
+    printing: () => ({title:'Printing…', text:'Keep the paper path clear.'}),
+    check: () => ({title:'How did it come out?', text:state.task && state.task.status === 'failed' ? 'Printing stopped early.' : ''}),
+    stuck: () => ({title:'Free the sheet', text:'Press the F11 feed button. Still stuck? Turn the printer off and on, then pull the sheet out gently.', button:'Paper is clear'}),
+    blank: () => ({title:'Turn the paper over', text:loose() ? 'Only the shiny side prints. Put the sheet in the other way round.' : 'Only the shiny side prints. Load the pack the other way round.', button:'Paper is turned over'}),
+    distorted: () => ({title:'Printed squashed', text:'Very detailed pages can print squashed. Make the page lighter or clean up the background, then try again.', button:'Ready to try again'}),
+    'no-response': () => ({title:'Nothing printed', text:'Check the printer is on and the paper is in, then try again.', button:'Ready to try again'}),
+    visible: () => ({title:loose() ? 'Next sheet' : 'Next page', text:loose() ? 'Shiny side to the print head.' : 'Tear the page off at the fold.', button:'Ready'}),
+    recovery: () => ({title:'Check the paper', text:'The last print may not have finished. Let it stop, take out the sheet and load a fresh one.', button:'Paper is ready'}),
+  };
+  function afterPhase() {
+    const task = printTask();
+    if (task && task.status === 'running' && task.total && task.sent >= task.total) return 'printing';
+    if (!state.paper_check || (state.task && state.task.status === 'running')) return '';
+    const last = state.last_print;
+    if (!last || last.task_id !== state.paper_check.task_id) return 'recovery';
+    if (choosingAgain || last.outcome === 'unconfirmed') return 'check';
+    return last.outcome;
+  }
+  function renderAfter() {
+    const phase = reachable ? afterPhase() : '';
+    $('recovery').hidden = !phase; document.body.classList.toggle('answering', ['printing','check'].includes(phase));
+    if (!phase) return phase;
+    const copy = AFTER[phase]();
+    $('outcome-title').textContent = copy.title; $('outcome-text').textContent = copy.text; $('outcome-text').hidden = !copy.text;
+    $('printing-progress').hidden = phase !== 'printing';
+    const choosing = ['printing','check'].includes(phase);
+    $('outcome-choices').hidden = !choosing; $('outcome-next').hidden = choosing;
+    $('outcome-back').hidden = phase === 'recovery';
+    // The server records an answer only once the print has finished, so the buttons wait for that.
+    for (const button of document.querySelectorAll('[data-outcome]')) button.disabled = pending || phase === 'printing';
+    if (!choosing) { $('paper-label').textContent = copy.button; $('paper-ready').disabled = running(); }
+    return phase;
+  }
+
+  function render() {
+    const active = running();
+    const selected = config();
+    documentControls();
+    $('printer-chip-label').textContent = state ? printerLabel() : 'Checking…';
+    $('printer-open').classList.toggle('on', reachable && !!state && state.connection.connected);
+    $('printer-open').setAttribute('aria-label', `Printer: ${$('printer-chip-label').textContent}. The app connects for each print. Change printer`);
+    for (const id of operationButtons) $(id).disabled = active || !reachable;
+    // Settings lock only while the printer is working (not while a setting is being saved), so focus stays put.
+    const taskRunning = appUpdating || !!(state && state.task && state.task.status === 'running');
+    for (const id of ['printer-address','printer-density','printer-device']) $(id).disabled = taskRunning;
+    document.querySelectorAll('input[name=media]').forEach(el => el.disabled = taskRunning);
+    const phase = state ? renderAfter() : '';
+    const ready = reachable && state && state.driver.ready;
+    const task = state && state.task;
+    // Transfer and status
+    const sending = task && task.status === 'running' && ['print','test'].includes(task.kind) && task.total && task.sent < task.total;
+    $('transfer-progress').hidden = !sending; $('cancel-printer').hidden = !(task && task.status === 'running'); $('cancel-printer').disabled = pending;
+    if (sending) { $('transfer-progress').max = task.total; $('transfer-progress').value = task.sent; }
+    if (!busy) {
+      let text = notice;
+      if (!text && task && task.status === 'running') text = sending ? `Sending to printer · ${Math.round(100 * task.sent / task.total)}%` : phase === 'printing' ? '' : plain(task.message);
+      else if (!text && task && ['done','sent','cancelled'].includes(task.status)) text = plain(task.message);
+      if (text || (task && task.status === 'running')) message(text);
+    }
+    // A failed task's message is shown once; it is not brought back after the next action clears it.
+    if (reachable && task && task.status === 'failed' && !pending && task.id !== shownFailure) { shownFailure = task.id; showError(plain(task.message)); }
+    // Print
+    const pageWarnings = result ? result.warnings : [];
+    const blank = !!result && !result.black_pixels;
+    const canPrint = ready && job && result && !dirty && !busy && !blank && !active && !state.paper_check;
+    $('print-bar').hidden = !(job && result && !dirty && !(state && state.paper_check) && !(task && task.status === 'running' && ['print','test'].includes(task.kind)));
+    const pages = job ? job.pages : 1, page = result ? result.settings.page : 1;
+    $('print-label').textContent = !reachable ? 'Waiting for the app…' : state && !state.driver.ready ? 'Set up printer' : pages > 1 ? `Print page ${page} of ${pages}` : 'Print';
+    $('print-page').dataset.does = state && reachable && !state.driver.ready ? 'setup' : 'print';
+    $('print-page').disabled = $('print-page').dataset.does === 'setup' ? active : !canPrint;
+    const reason = blank ? 'This page is blank. Choose another page or make it darker.' : reachable && state && !state.driver.ready ? state.driver.message : '';
+    $('print-requirements').textContent = reason; $('print-requirements').hidden = !reason;
+    $('print-guide').hidden = $('print-bar').hidden || blank;
+    const warnings = [state && state.config_warning, ...pageWarnings].filter(Boolean);
+    $('warnings').replaceChildren(...warnings.map(text => Object.assign(document.createElement('p'), {textContent:text})));
+    $('warnings').hidden = !warnings.length || $('print-guide').hidden;
+    // A very detailed (dense) page has printed squashed: say so plainly and offer the fix.
+    const heavy = !!result && result.settings.mode === 'dither' && result.coverage > 15;
+    $('heavy-note').hidden = !heavy || $('print-guide').hidden;
+    $('heavy-clean').hidden = Number($('tone').value) <= -3 && $('clean_background').checked;
+    if (!state) return;
+    // Printer panel
+    $('driver-status').textContent = state.driver.ready ? '' : state.driver.message; $('driver-status').hidden = state.driver.ready;
+    const device = state.discovery.devices.find(d => d.address.toUpperCase() === selected.address);
+    $('paired-status').textContent = device ? `${device.name}: ${device.paired ? 'paired' : 'not paired yet'}.` : selected.address ? 'Your saved F11. It connects when you print.' : 'Choose your printer.';
+    $('connect-printer').lastChild.textContent = state.connection.connected && state.connection.address === selected.address ? 'Connected' : 'Connect';
+    $('connect-printer').disabled = active || !reachable || (state.connection.connected && state.connection.address === selected.address);
+    $('disconnect-printer').disabled = active || !state.connection.connected;
+    const checked = state.readiness;
+    $('readiness-message').textContent = checked ? `Check passed. Nothing was printed. This page is ${checked.bytes.toLocaleString()} bytes; allow about ${Math.ceil(checked.minimum_seconds)} seconds to send.` : 'Runs the real driver and opens Bluetooth, but sends nothing to print and feeds no paper.';
+    $('check-page').disabled = active || !!state.paper_check || !ready || !job || !result || dirty || busy || blank;
+    $('check-test').disabled = active || !!state.paper_check || !ready;
+    $('print-test').disabled = active || !ready || !!state.paper_check;
+    // Pairing questions open the printer panel so they are never missed.
+    const q = state.prompt;
+    $('pairing-question').hidden = !q;
+    if (q) {
+      if (!$('printer-panel').open) openPanel('printer-panel');
+      if (q.id !== questionId) { $('pairing-value').value = ''; questionId = q.id; }
+      $('pairing-message').textContent = q.message;
+      $('pairing-value').hidden = q.kind === 'confirm';
+      $('pairing-value').maxLength = q.kind === 'passkey' ? 6 : 16; $('pairing-value').inputMode = q.kind === 'passkey' ? 'numeric' : 'text';
+      $('pairing-submit').textContent = q.kind === 'confirm' ? 'Confirm code' : q.kind === 'passkey' ? 'Submit passkey' : 'Submit PIN';
+    } else { questionId = null; $('pairing-value').value = ''; }
+    $('pairing-submit').disabled = pending; $('pairing-reject').disabled = pending;
+  }
+
   async function refresh() {
     clearTimeout(timer);
     try {
-      const response=await fetch('/api/printer/status',{cache:'no-store'});
-      if(!response.ok)throw new Error('Printer status could not be read. Reload the app.');
-      state=await response.json();reachable=true;
-      if(!initialised){for(const [key,id] of Object.entries(controls))$(id).value=state.config[key];initialised=true;}
-      const select=$('printer-device'), signature=JSON.stringify(state.discovery.devices);
-      if(select.dataset.signature!==signature){
-        const previous=select.value;
-        select.replaceChildren(new Option('Select a device, or enter its address below',''));
-        for(const device of state.discovery.devices)select.add(new Option(`${device.name} · ${device.address}${device.paired?' · paired':''}`,device.address));
-        select.value=previous;select.dataset.signature=signature;
+      const response = await fetch('/api/printer/status', {cache:'no-store'});
+      if (!response.ok) throw new Error('Printer status could not be read. Reload the app.');
+      state = await response.json(); reachable = true;
+      if (!initialised) {
+        $('printer-address').value = state.config.address; $('printer-channel').value = state.config.channel; $('printer-density').value = state.config.density;
+        $('printer-mode').value = state.config.print_mode; $('printer-chunk').value = state.config.chunk_size; $('printer-pause').value = state.config.pause_ms;
+        setMedia(state.config.media); initialised = true;
       }
-    } catch(e) {reachable=false;error(e.message+' No print request will be retried automatically.');}
-    render();timer=setTimeout(refresh,state && state.task && state.task.status==='running'?800:3000);
+      const select = $('printer-device'), signature = JSON.stringify(state.discovery.devices);
+      if (select.dataset.signature !== signature) {
+        const previous = select.value;
+        select.replaceChildren(new Option('Your saved F11', ''));
+        for (const device of state.discovery.devices) select.add(new Option(`${device.name}${device.paired ? ' · paired' : ''}`, device.address));
+        select.value = previous; select.dataset.signature = signature;
+      }
+    } catch (e) { reachable = false; showError(e.message + ' Nothing is ever resent automatically.'); }
+    render(); timer = setTimeout(refresh, state && state.task && state.task.status === 'running' ? 800 : 3000);
   }
   async function exclusive(work) {
-    if(pending)return;
-    pending=true;notice=null;error('');render();
-    try{await work();}catch(e){error(e.message+' If this happened while starting a print, check its status and the paper before trying again.');}
-    finally{pending=false;await refresh();}
+    if (pending) return;
+    pending = true; notice = ''; showError(''); render();
+    try { await work(); }
+    catch (e) { showError(e.message); }
+    finally { pending = false; await refresh(); }
   }
-  async function action(kind) {
+  async function action(kind, extra={}) {
     // Capture the page at the click, before awaiting any network request.
-    const payload={action:kind,request_id:requestId()};
-    if(['print','check'].includes(kind)){
-      if(!job || !result || dirty || busy)return;
-      payload.document_id=job.id;payload.result_id=result.base.split('/')[4];
+    const payload = {action:kind, request_id:requestId(), ...extra};
+    if (['print','check'].includes(kind)) {
+      if (!job || !result || dirty || busy) return;
+      payload.document_id = job.id; payload.result_id = result.base.split('/')[4];
     }
-    if(['check','check-test'].includes(kind))payload.config=config();
-    if(['print','test'].includes(kind)){
-      payload.config=config();
-      const approved=await review(kind,payload.config);
-      if(!approved)return;
-      payload.confirmed=true;payload.warnings_confirmed=true;
+    if (['check','check-test','print','test'].includes(kind)) payload.config = config();
+    if (['print','test'].includes(kind)) {
+      // Print is the approval (the paper instruction sits right above it). Pages with quality
+      // warnings still need an explicit "print it anyway", which the server also requires.
+      const warnings = kind === 'print' ? result.warnings : [];
+      if (warnings.length && !(await review(warnings))) return;
+      payload.confirmed = true; payload.warnings_confirmed = true;
     }
-    await exclusive(async()=>{
-      if(!['refresh','scan','disconnect','print','test','check','check-test'].includes(kind))await post('config',config());
-      await post('action',payload);
+    await exclusive(async () => {
+      if (!['refresh','scan','disconnect','print','test','check','check-test'].includes(kind)) await post('config', config());
+      await post('action', payload);
     });
   }
-  let reviewing=false;
-  async function review(kind,selected) {
-    if(reviewing)return false;
-    reviewing=true;
-    const warnings=kind==='print'?result.warnings:[];
-    $('review-thumbnail').src=kind==='print'?result.base+'thermal.png':'/api/printer/test-page.png';
-    $('review-summary').textContent=`${kind==='print'?job.name+' · page '+result.settings.page+(result.comparison?' · detail comparison':''):'Test pattern'} · A4 · ${selected.media===101?'Single loose sheet (101)':'Folded paper (103)'} · density ${selected.density} · ${kind==='print'?result.orientation:'portrait'} · 203 dpi · F11 ${selected.address}`;
-    $('review-warning').textContent=[state.config_warning,...warnings].filter(Boolean).join(' ');
-    $('review-warning').hidden=!$('review-warning').textContent;
-    $('review-paper').checked=false;$('review-quality').checked=false;
-    $('review-quality-label').hidden=!warnings.length;
-    const dialog=$('print-review');dialog.showModal();
-    return new Promise(resolve=>{
-      const done=value=>{dialog.close();reviewing=false;resolve(value);};
-      $('review-print').onclick=()=>{
-        if(!$('review-paper').checked || (warnings.length && !$('review-quality').checked))return;
-        done(true);
-      };
-      $('review-cancel').onclick=()=>done(false);
-      dialog.oncancel=e=>{e.preventDefault();done(false);};
-      $('review-inspect').onclick=()=>{done(false);if(kind==='print'){applyZoom(2);$('output-well').scrollIntoView({behavior:'smooth'});}};
+  let reviewing = false;
+  function review(warnings) {
+    if (reviewing) return Promise.resolve(false);
+    reviewing = true;
+    $('review-thumbnail').src = result.base + 'thermal.png';
+    $('review-warning').textContent = warnings.join(' ');
+    $('review-quality').checked = false; $('review-print').disabled = true;
+    const dialog = $('print-review'); dialog.showModal();
+    return new Promise(resolve => {
+      const done = value => { dialog.close(); reviewing = false; resolve(value); };
+      $('review-quality').onchange = () => { $('review-print').disabled = !$('review-quality').checked; };
+      $('review-print').onclick = () => { if ($('review-quality').checked) done(true); };
+      $('review-cancel').onclick = () => done(false);
+      dialog.oncancel = e => { e.preventDefault(); done(false); };
+      $('review-inspect').onclick = () => { done(false); applyZoom(true); $('paper-well').scrollIntoView({behavior:'smooth'}); };
     });
   }
-  $('paper-ready').addEventListener('click',()=>{
-    if(state && state.paper_check)exclusive(()=>post('paper-ready',{task_id:state.paper_check.task_id,confirmed:true}));
+  $('print-page').addEventListener('click', () => { if ($('print-page').dataset.does === 'setup') openPanel('printer-panel'); else action('print'); });
+  for (const [id, kind] of Object.entries({'scan-printers':'scan','refresh-printer':'refresh','pair-printer':'pair','connect-printer':'setup','disconnect-printer':'disconnect','check-page':'check','check-test':'check-test'}))
+    $(id).addEventListener('click', () => action(kind));
+  $('print-test').addEventListener('click', () => { closePanel('help-panel'); action('test'); });
+  $('cancel-printer').addEventListener('click', () => exclusive(() => post('cancel', {})));
+  // "Fine" is the whole answer: record it, confirm the paper, and in a longer document get the next page ready.
+  $('outcome-ok').addEventListener('click', () => {
+    if (!state || !state.last_print || !state.paper_check) return;
+    const last = state.last_print, check = state.paper_check, wasPage = last.kind === 'print' && result ? result.settings.page : 0;
+    choosingAgain = false;
+    exclusive(async () => {
+      await post('outcome', {task_id:last.task_id, outcome:'visible'});
+      await post('paper-ready', {task_id:check.task_id, confirmed:true});
+      if (wasPage && job && wasPage < job.pages) goToPage(wasPage + 1);
+    });
   });
-  for(const [id,kind] of Object.entries({'scan-printers':'scan','refresh-printer':'refresh','pair-printer':'pair','connect-printer':'setup','disconnect-printer':'disconnect','print-test':'test','print-page':'print','check-page':'check','check-test':'check-test'}))$(id).addEventListener('click',()=>action(kind));
-  $('save-printer').addEventListener('click',()=>exclusive(async()=>{await post('config',config());notice='Printer settings saved.';}));
-  $('cancel-printer').addEventListener('click',()=>exclusive(()=>post('cancel',{})));
-  async function answer(reject){
-    if(!state || !state.prompt)return;
-    const data={id:state.prompt.id,value:reject?null:state.prompt.kind==='confirm'?true:$('pairing-value').value};
-    $('pairing-value').value='';await exclusive(()=>post('answer',data));
+  for (const button of document.querySelectorAll('[data-outcome]:not(#outcome-ok)'))
+    button.addEventListener('click', () => { if (state && state.last_print) { choosingAgain = false; exclusive(() => post('outcome', {task_id:state.last_print.task_id, outcome:button.dataset.outcome})); } });
+  $('outcome-back').addEventListener('click', () => { choosingAgain = true; render(); });
+  $('paper-ready').addEventListener('click', () => { if (state && state.paper_check) { choosingAgain = false; exclusive(() => post('paper-ready', {task_id:state.paper_check.task_id, confirmed:true})); } });
+  // Paper and darkness are printer settings: saved straight away (not while printing).
+  function paperChanged() { documentControls(); exclusive(async () => { await post('config', config()); $('paper-status').textContent = `Set to ${PAPER[mediaValue()].name}, ${$('printer-density').selectedOptions[0].text.toLowerCase()} darkness.`; }); }
+  document.querySelectorAll('input[name=media]').forEach(el => el.addEventListener('change', paperChanged));
+  $('printer-density').addEventListener('change', paperChanged);
+  $('printer-device').addEventListener('change', () => { if ($('printer-device').value) $('printer-address').value = $('printer-device').value; render(); });
+  $('printer-address').addEventListener('input', render);
+  async function answer(reject) {
+    if (!state || !state.prompt) return;
+    const data = {id:state.prompt.id, value:reject ? null : state.prompt.kind === 'confirm' ? true : $('pairing-value').value};
+    $('pairing-value').value = ''; await exclusive(() => post('answer', data));
   }
-  $('pairing-submit').addEventListener('click',()=>answer(false));$('pairing-reject').addEventListener('click',()=>answer(true));
-  $('pairing-value').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();answer(false);}});
-  $('printer-device').addEventListener('change',()=>{if($('printer-device').value)$('printer-address').value=$('printer-device').value;render();});
-  for(const id of Object.values(controls))$(id).addEventListener('input',render);
-  for(const button of document.querySelectorAll('[data-outcome]'))button.addEventListener('click',()=>{if(state && state.last_print)exclusive(()=>post('outcome',{task_id:state.last_print.task_id,outcome:button.dataset.outcome}));});
-  document.addEventListener('preview-state',render);
+  $('pairing-submit').addEventListener('click', () => answer(false)); $('pairing-reject').addEventListener('click', () => answer(true));
+  $('pairing-value').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); answer(false); } });
+  // Very detailed pages: clean up the background first, then make the page lighter.
+  $('heavy-clean').addEventListener('click', () => {
+    if (!$('clean_background').checked && lookValue() !== 'photo') $('clean_background').checked = true;
+    else { $('tone').value = String(Math.max(-3, Number($('tone').value) - 2)); toneChanged(); }
+    markDirty(0);
+  });
+  document.addEventListener('preview-state', render);
   refresh();
 })();

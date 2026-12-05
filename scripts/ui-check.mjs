@@ -1,0 +1,289 @@
+// Browser check for the Thermal Prep screen. Runs the real local server (upload and page preparation are
+// real), and answers the printer and update requests with a simulated printer that enforces the same rules
+// as printer_service.py: Print needs confirmed:true, pages with warnings need warnings_confirmed:true,
+// a print leaves a paper check that must be confirmed, and results are recorded only after a print finishes.
+// Not exercised: Bluetooth, the Rongta driver, GitHub. Run: npm run test:ui (needs python3 with Pillow/reportlab).
+import { chromium } from 'playwright-core';
+import { spawn } from 'node:child_process';
+import { existsSync, readdirSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import assert from 'node:assert/strict';
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const FIXTURES = path.join(ROOT, 'tests/ui-fixtures');
+const output = process.env.UI_ARTIFACTS || path.join(tmpdir(), 'thermal-prep-ui');
+mkdirSync(output, {recursive:true});
+const roots = [path.join(process.env.HOME || '', '.cache/ms-playwright'), '/opt/pw-browsers'];
+const chrome = process.env.UI_CHROME || roots.flatMap(root => existsSync(root) ? readdirSync(root).filter(n => /^chromium-\d+$/.test(n)).sort().reverse().flatMap(n => ['chrome-linux64/chrome','chrome-linux/chrome'].map(p => path.join(root, n, p))) : []).filter(existsSync)[0];
+const python = process.env.PYTHON || 'python3';
+const port = await new Promise(resolve => { const s = net.createServer().listen(0, () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+const home = mkdtempSync(path.join(tmpdir(), 'thermal-prep-home-'));
+const server = spawn(python, ['app.py', '--port', String(port)], {cwd:ROOT, env:{...process.env, HOME:home, PYTHONPATH:ROOT}, stdio:['ignore','pipe','pipe']});
+await new Promise((resolve, reject) => { server.stdout.on('data', d => { if (String(d).includes('Thermal Prep:')) resolve(); }); server.on('exit', code => reject(new Error('server exited ' + code))); setTimeout(() => reject(new Error('server did not start')), 15000); });
+const BASE = `http://127.0.0.1:${port}`;
+let checks = 0;
+const ok = (value, text) => { assert(value, text); checks++; };
+const eq = (a, b, text) => { assert.deepEqual(a, b, text); checks++; };
+
+// ── Simulated printer service (same rules as printer_service.py) ──
+function printer() {
+  const s = {config:{address:'E2:BF:FB:66:30:50', channel:1, media:101, density:8, print_mode:5, chunk_size:256, pause_ms:50},
+    task:null, driver:{ready:true, message:'Rongta F11 driver installed.'}, discovery:{adapters:[], devices:[{name:'F11', address:'E2:BF:FB:66:30:50', paired:true, trusted:true}]},
+    bluetooth_error:null, connection:{connected:false, address:null, channel:null, last_error:null}, prompt:null, pairing_display:null,
+    last_print:null, paper_check:null, config_warning:null, readiness:null};
+  const log = [];
+  let n = 0;
+  const id = () => 'task' + (++n).toString().padStart(4, '0');
+  return {s, log,
+    handle(pathname, body) {
+      log.push({path:pathname, body});
+      const active = s.task && s.task.status === 'running';
+      const fail = text => ({status:400, json:{error:text}});
+      if (pathname === '/api/printer/status') return {json:s};
+      if (pathname === '/api/printer/config') { if (active) return fail('Wait for the current printer operation to finish before changing its settings.'); s.config = {...s.config, ...body}; return {json:s}; }
+      if (pathname === '/api/printer/cancel') { if (active) s.task.status = 'cancelled'; return {json:s}; }
+      if (pathname === '/api/printer/answer') { s.prompt = null; return {json:{ok:true}}; }
+      if (pathname === '/api/printer/paper-ready') {
+        if (active || !s.paper_check || body.task_id !== s.paper_check.task_id || body.confirmed !== true) return fail('Confirm the current paper check after printing has stopped.');
+        s.paper_check = null; return {json:{ok:true}};
+      }
+      if (pathname === '/api/printer/outcome') {
+        if (!['visible','blank','stuck','no-response','distorted'].includes(body.outcome)) return fail('Choose one of the displayed print results.');
+        if (active || !s.last_print || body.task_id !== s.last_print.task_id) return fail('That print result is no longer current.');
+        if (body.outcome !== 'visible') s.paper_check = {status:'uncertain', task_id:s.paper_check ? s.paper_check.task_id : s.last_print.task_id};
+        s.last_print.outcome = body.outcome; return {json:{ok:true}};
+      }
+      if (pathname === '/api/printer/action') {
+        if (active) return fail('A printer operation is already running. It will not be started twice.');
+        if (['print','test'].includes(body.action)) {
+          if (s.paper_check) return fail('Check the previous print and confirm a fresh sheet before printing again.');
+          if (body.confirmed !== true || !body.config) return fail('Review the page and printer settings before printing.');
+        }
+        if (['check','check-test'].includes(body.action) && s.paper_check) return fail('Finish the previous paper check before opening another connection.');
+        s.task = {id:id(), kind:body.action, status:'running', message:'Starting…', sent:0, total:0};
+        return {status:202, json:{task_id:s.task.id, duplicate:false}};
+      }
+      return {status:404, json:{error:'Not found.'}};
+    },
+    // Test helpers move the simulated task on, as the real worker thread would.
+    sending(sent, total) { Object.assign(s.task, {message:`Sending printer data: ${sent} of ${total} bytes.`, sent, total}); },
+    waitingForPage() { Object.assign(s.task, {message:'All data sent. Waiting for the printer to finish the page and feed it out. Do not switch it off.', sent:s.task.total}); },
+    finishPrint() { s.paper_check = {status:'check', task_id:s.task.id}; s.last_print = {task_id:s.task.id, kind:s.task.kind, outcome:'unconfirmed'}; Object.assign(s.task, {status:'sent', message:'Data sent. Check the paper and record the result below; the printer has not confirmed a successful print.'}); },
+    finish(message='Printer setup refreshed.') { Object.assign(s.task, {status:'done', message}); },
+  };
+}
+function updates() {
+  const s = {status:'idle', message:'Check GitHub for a new version.', current:'1.4.0', enabled:true, restart_required:false, available:null, can_restore:false};
+  const log = [];
+  return {s, log, handle(pathname, body) {
+    log.push({path:pathname, body});
+    if (pathname === '/api/updates/status') return {json:s};
+    if (pathname === '/api/updates/action') { if (body.action === 'check') { s.status = 'checking'; } return {json:s}; }
+    return {status:404, json:{}};
+  }};
+}
+
+const browser = await chromium.launch({executablePath:chrome, headless:true, args:['--no-sandbox']});
+async function open({width, height, touch}) {
+  const context = await browser.newContext({viewport:{width, height}, isMobile:false, hasTouch:touch});
+  const page = await context.newPage(); page.setDefaultTimeout(8000);
+  const errors = []; page.on('pageerror', e => errors.push(e.message));
+  const p = printer(), u = updates(), converts = [];
+  await page.route('**/api/printer/**', async route => {
+    const url = new URL(route.request().url()); const body = route.request().postData() ? JSON.parse(route.request().postData()) : {};
+    const r = p.handle(url.pathname, body); await route.fulfill({status:r.status || 200, contentType:'application/json', body:JSON.stringify(r.json)});
+  });
+  await page.route('**/api/updates/**', async route => {
+    const url = new URL(route.request().url()); const body = route.request().postData() ? JSON.parse(route.request().postData()) : {};
+    const r = u.handle(url.pathname, body); await route.fulfill({status:r.status || 200, contentType:'application/json', body:JSON.stringify(r.json)});
+  });
+  page.on('request', r => { if (r.url().endsWith('/api/convert')) converts.push(JSON.parse(r.postData())); });
+  await page.goto(BASE + '/');
+  return {context, page, errors, p, u, converts};
+}
+// Wait for the screen's next printer-status poll to arrive and be drawn (not a fixed delay).
+const settle = async page => { await page.waitForResponse(r => r.url().endsWith('/api/printer/status'), {timeout:10000}); await page.waitForTimeout(150); };
+async function layout(page, name, width) {
+  ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), `${name} overflows at ${width}`);
+  const clipped = await page.evaluate(() => [...document.querySelectorAll('.chip-text>span,button,.button-link,#filename')].filter(e => e.checkVisibility() && e.scrollWidth > e.clientWidth + 1 && !e.matches('#filename')).map(e => e.textContent.trim()));
+  eq(clipped, [], `${name} has clipped labels at ${width}`);
+  await page.screenshot({path:`${output}/${name}-${width}.png`, fullPage:true});
+}
+async function upload(page, file) { await page.setInputFiles('#file', path.join(FIXTURES, file)); await page.locator('#prepared').waitFor({state:'visible'}); await page.waitForFunction(() => !document.getElementById('settings').disabled); }
+const lastAction = p => p.log.filter(e => e.path === '/api/printer/action').at(-1)?.body;
+// Do something that changes the page, then wait for the new preview to be requested and ready.
+async function applied(page, converts, work) {
+  const before = converts.length; await work();
+  await page.waitForFunction(() => true); for (let i = 0; i < 80 && converts.length === before; i++) await page.waitForTimeout(50);
+  assert(converts.length > before, 'the change was applied'); checks++;
+  await page.waitForFunction(() => !document.getElementById('settings').disabled && !document.getElementById('prepared').classList.contains('outdated'));
+  return converts.at(-1).settings;
+}
+
+try {
+  for (const size of [{width:480, height:800, touch:true}, {width:800, height:480, touch:true}, {width:1024, height:600, touch:true}, {width:1280, height:800, touch:false}, {width:1920, height:1080, touch:false}]
+    .filter(s => !process.env.UI_WIDTHS || process.env.UI_WIDTHS.split(',').includes(String(s.width)))) {
+    const W = size.width;
+    const {context, page, errors, p, u, converts} = await open(size);
+    await settle(page);
+    // ── Start: one screen, Printer and Paper say what is set ──
+    eq(await page.locator('#printer-chip-label').textContent(), 'Ready');
+    eq(await page.locator('#paper-chip-label').textContent(), 'A4 sheets');
+    ok(await page.locator('#dropzone').isVisible()); ok(await page.locator('#print-bar').isHidden());
+    eq(await page.locator('.dropzone-button').textContent(), 'Choose a file');
+    eq(await page.locator('h1,.intro,.metrics,#connection-badge,#check-page:visible').count(), 0, 'old intro, metrics and checks are gone from the main screen');
+    // Updates are checked by themselves when the app opens.
+    ok(u.log.some(e => e.path === '/api/updates/action' && e.body.action === 'check'), 'automatic update check');
+    await layout(page, 'start', W);
+
+    // ── A grey photo of a page: cleaned, ready, Print is the approval ──
+    await upload(page, 'grey-photo-of-music.jpg');
+    eq(await page.locator('#filename').textContent(), 'grey-photo-of-music');
+    eq(converts.at(-1).settings.clean_background, true); eq(converts.at(-1).settings.mode, 'dither');
+    ok(await page.locator('#page-row').isHidden(), 'no page arrows for one page');
+    eq(await page.locator('#print-label').textContent(), 'Print'); ok(!(await page.locator('#print-page').isDisabled()));
+    eq(await page.locator('#guide-paper').textContent(), 'Load one A4 sheet, shiny side to the print head.');
+    eq(await page.locator('#status').textContent(), '');
+    await layout(page, 'ready', W);
+    await page.locator('#print-page').click();
+    const printed = lastAction(p);
+    eq([printed.action, printed.confirmed, printed.warnings_confirmed, printed.config.media], ['print', true, true, 101]);
+    ok(await page.locator('#print-review').evaluate(d => !d.open), 'no second confirmation for a page without warnings');
+    p.sending(1200, 2400); await settle(page);
+    eq(await page.locator('#status').textContent(), 'Sending to printer · 50%'); ok(await page.locator('#transfer-progress').isVisible()); ok(await page.locator('#cancel-printer').isVisible());
+    ok(await page.locator('#print-bar').isHidden());
+    p.waitingForPage(); await settle(page);
+    eq(await page.locator('#outcome-title').textContent(), 'Printing…'); ok(await page.locator('#printing-progress').isVisible());
+    ok(await page.locator('#outcome-ok').isDisabled(), 'answers wait until the print has finished');
+    await layout(page, 'printing', W);
+    p.finishPrint(); await settle(page);
+    eq(await page.locator('#outcome-title').textContent(), 'How did it come out?');
+    eq(await page.locator('#outcome-choices button').allTextContents(), ['Fine','Stuck','Blank','Squashed']);
+    ok(!(await page.locator('#outcome-ok').isDisabled()));
+    ok(!(await page.locator('main').textContent()).includes('Data sent'));
+    await layout(page, 'how-did-it-come-out', W);
+    // "Fine" is one tap: record "visible", then confirm the paper.
+    await page.locator('#outcome-ok').click(); await page.waitForFunction(() => document.getElementById('recovery').hidden);
+    const after = p.log.filter(e => ['/api/printer/outcome','/api/printer/paper-ready'].includes(e.path)).map(e => [e.path.split('/').pop(), e.body.outcome || e.body.confirmed]);
+    eq(after.slice(-2), [['outcome','visible'],['paper-ready',true]]);
+    ok(await page.locator('#print-bar').isVisible());
+
+    // ── Stuck keeps its help; Back returns to the answers ──
+    await page.locator('#print-page').click(); p.finishPrint(); await settle(page);
+    await page.locator('#outcome-stuck').click(); await page.waitForFunction(() => document.getElementById('outcome-title').textContent === 'Free the sheet');
+    eq(p.s.last_print.outcome, 'stuck'); eq(p.s.paper_check.status, 'uncertain');
+    eq(await page.locator('#paper-ready').textContent(), 'Paper is clear');
+    await page.locator('#outcome-back').click(); ok(await page.locator('#outcome-blank').isVisible());
+    await page.locator('#outcome-squashed').click(); await page.waitForFunction(() => document.getElementById('outcome-title').textContent === 'Printed squashed');
+    await layout(page, 'squashed', W);
+    await page.locator('#paper-ready').click(); await page.waitForFunction(() => document.getElementById('recovery').hidden);
+    eq(p.s.paper_check, null);
+
+    // ── Adjust: three pictures and one slider; every change applies by itself ──
+    await page.locator('#adjust').evaluate(el => el.open = true);
+    eq((await applied(page, converts, () => page.locator('.look').first().click())).mode, 'threshold');
+    const tone = value => () => page.evaluate(v => { const t = document.getElementById('tone'); t.value = v; t.dispatchEvent(new Event('input')); t.dispatchEvent(new Event('change')); }, value);
+    const darker = await applied(page, converts, tone('2')); eq([darker.threshold, darker.brightness], [200, 0.84]);
+    const photo = await applied(page, converts, () => page.locator('.look').nth(2).click()); eq([photo.mode, photo.clean_background], ['dither', false]);
+    await layout(page, 'adjust', W);
+    // A dense photo: plain warning and one fix.
+    await applied(page, converts, tone('0'));
+    ok(await page.locator('#heavy-note').isVisible(), 'heavy note on a dense dithered page');
+    eq((await applied(page, converts, () => page.locator('#heavy-clean').click())).brightness, 1.16);
+    await page.locator('#adjust').evaluate(el => el.open = false);
+
+    // ── Several pages: arrows, Print says which page, Fine gets the next one ready ──
+    await page.locator('#clear').click(); await page.locator('#dropzone').waitFor({state:'visible'});
+    await upload(page, 'three-pages.pdf');
+    ok(await page.locator('#page-row').isVisible()); eq(await page.locator('#print-label').textContent(), 'Print page 1 of 3');
+    eq((await applied(page, converts, () => page.locator('#page-next').click())).page, 2);
+    eq(await page.locator('#print-label').textContent(), 'Print page 2 of 3');
+    await page.locator('#print-page').click(); p.finishPrint(); await settle(page);
+    await page.locator('#outcome-ok').click(); await page.waitForFunction(() => document.getElementById('print-label').textContent === 'Print page 3 of 3');
+    eq(converts.at(-1).settings.page, 3);
+    await layout(page, 'pages', W);
+
+    // ── A page with quality warnings still needs "print it anyway" (the server requires it) ──
+    await page.locator('#clear').click(); await page.locator('#dropzone').waitFor({state:'visible'});
+    await upload(page, 'mostly-black.png');
+    ok(await page.locator('#warnings').isVisible());
+    const before = p.log.filter(e => e.path === '/api/printer/action').length;
+    await page.locator('#print-page').click(); ok(await page.locator('#print-review').evaluate(d => d.open));
+    ok(await page.locator('#review-print').isDisabled());
+    await page.locator('#review-cancel').click(); eq(p.log.filter(e => e.path === '/api/printer/action').length, before, 'Not now sends nothing');
+    await page.locator('#print-page').click(); await page.locator('#review-quality').check(); await page.locator('#review-print').click();
+    await page.waitForFunction(() => document.getElementById('print-bar').hidden);
+    eq([lastAction(p).confirmed, lastAction(p).warnings_confirmed], [true, true]);
+    p.finishPrint(); await settle(page); await page.locator('#outcome-ok').click(); await page.waitForFunction(() => document.getElementById('recovery').hidden);
+
+    // ── Paper panel: saved straight away; the chip and guide follow ──
+    await page.locator('#paper-open').click(); ok(await page.locator('#paper-panel').isVisible());
+    await page.locator('#paper-panel label.choice').nth(1).click(); await page.waitForFunction(() => document.getElementById('paper-status').textContent.startsWith('Set to'));
+    eq(p.s.config.media, 103); eq(await page.locator('#paper-chip-label').textContent(), 'Folded pack');
+    await layout(page, 'paper-panel', W);
+    await page.keyboard.press('Escape'); ok(await page.locator('#paper-panel').isHidden()); ok(await page.locator('#paper-open').evaluate(el => el === document.activeElement));
+    eq(await page.locator('#guide-paper').textContent(), 'Check the folded pack can feed freely.');
+    await page.locator('#paper-open').click(); await page.locator('#paper-panel label.choice').first().click(); await page.waitForFunction(() => document.getElementById('paper-chip-label').textContent === 'A4 sheets'); await page.keyboard.press('Escape');
+
+    // ── Printer panel, pairing question, driver missing ──
+    await page.locator('#printer-open').click(); ok(await page.locator('#printer-panel').isVisible());
+    await page.locator('#connect-printer').click(); await page.waitForTimeout(200); eq(lastAction(p).action, 'setup');
+    p.s.prompt = {id:'q1', kind:'pin', message:'Enter the PIN shown on the printer'}; p.finish('F11 connected. Load A4 thermal paper, then press Print.'); await settle(page);
+    ok(await page.locator('#pairing-question').isVisible()); eq(await page.locator('#status').textContent(), 'Printer connected.');
+    await layout(page, 'printer-panel', W);
+    await page.locator('#pairing-value').fill('0000'); await page.locator('#pairing-submit').click(); await page.waitForTimeout(200);
+    ok(p.log.some(e => e.path === '/api/printer/answer' && e.body.value === '0000'));
+    await page.keyboard.press('Escape');
+    p.s.driver = {ready:false, message:'Install the F11 driver: run install.sh once.'}; await settle(page);
+    eq(await page.locator('#printer-chip-label').textContent(), 'Needs setup'); eq(await page.locator('#print-label').textContent(), 'Set up printer');
+    await page.locator('#print-page').click(); ok(await page.locator('#printer-panel').isVisible()); eq(await page.locator('#driver-status').textContent(), 'Install the F11 driver: run install.sh once.');
+    await page.keyboard.press('Escape'); p.s.driver = {ready:true, message:'ok'}; await settle(page);
+
+    // ── Help: test page, checks without printing, problem report ──
+    await page.locator('#help-open').click(); ok(await page.locator('#help-panel').isVisible());
+    await layout(page, 'help', W);
+    await page.locator('#print-test').click(); eq([lastAction(p).action, lastAction(p).confirmed], ['test', true]); ok(await page.locator('#help-panel').isHidden());
+    p.finishPrint(); await settle(page); await page.locator('#outcome-ok').click(); await page.waitForFunction(() => document.getElementById('recovery').hidden);
+    await page.locator('#help-open').click(); await page.locator('#checks').evaluate(el => el.open = true);
+    await page.locator('#check-page').click(); await page.waitForTimeout(200); eq(lastAction(p).action, 'check');
+    p.finish('Checks passed: one F11 page prepared and Bluetooth connection opened. No print data sent.'); await settle(page);
+    eq(await page.locator('#status').textContent(), 'Check passed: the printer and this page are ready. Nothing was printed.');
+    eq(await page.locator('#printer-diagnostics').getAttribute('href'), '/api/printer/diagnostics');
+    await page.keyboard.press('Escape');
+
+    // ── A failed print: plain words, then the paper question ──
+    await page.locator('#print-page').click();
+    // This page has warnings, so Print asks first.
+    await page.locator('#review-quality').check(); await page.locator('#review-print').click(); await page.waitForTimeout(300);
+    eq(lastAction(p).action, 'print');
+    p.s.paper_check = {status:'uncertain', task_id:p.s.task.id}; p.s.last_print = {task_id:p.s.task.id, kind:'print', outcome:'unconfirmed'};
+    Object.assign(p.s.task, {status:'failed', message:'Bluetooth connection lost. No automatic retry or mid-page resume. Let buffered printing finish, power-cycle the F11, load a fresh sheet and close other printer apps before printing the whole page again.'});
+    await settle(page);
+    eq(await page.locator('#error').textContent(), 'Bluetooth connection lost.'); eq(await page.locator('#outcome-title').textContent(), 'How did it come out?');
+    eq(await page.locator('#outcome-text').textContent(), 'Printing stopped early.');
+    await page.locator('#outcome-blank').click(); await page.waitForFunction(() => document.getElementById('outcome-title').textContent === 'Turn the paper over');
+    await page.locator('#paper-ready').click(); await page.waitForFunction(() => document.getElementById('recovery').hidden);
+    // After a restart with the paper state unknown: one plain question.
+    p.s.paper_check = {status:'uncertain', task_id:'recovery'}; p.s.last_print = null; await settle(page);
+    eq(await page.locator('#outcome-title').textContent(), 'Check the paper'); ok(await page.locator('#outcome-back').isHidden());
+    await page.locator('#paper-ready').click(); await page.waitForFunction(() => document.getElementById('recovery').hidden);
+    eq(p.log.filter(e => e.path === '/api/printer/paper-ready').at(-1).body, {task_id:'recovery', confirmed:true});
+
+    // ── Update banner: Restart installs (after confirming, because a document is open) ──
+    Object.assign(u.s, {status:'ready', message:'Update available.', available:{version:'1.4.1', notes:'Small fixes.'}});
+    await page.evaluate(() => document.dispatchEvent(new Event('preview-state'))); await page.locator('#update-banner').waitFor({state:'visible'});
+    eq(await page.locator('#update-banner-text').textContent(), 'An update is available. Restart to apply the update.');
+    await layout(page, 'update-banner', W);
+    let asked = '';
+    page.once('dialog', dialog => { asked = dialog.message(); dialog.dismiss(); });
+    await page.locator('#update-now').click(); await page.waitForTimeout(300);
+    ok(asked.startsWith('Restarting closes the document'), 'asks before closing the open document');
+    ok(!u.log.some(e => e.path === '/api/updates/action' && e.body.action === 'install'), 'declining installs nothing');
+
+    eq(errors, [], errors.join('\n'));
+    await context.close();
+  }
+  console.log(`${checks} browser checks passed at Pi screen sizes (real server for files and preparation; printer and updates simulated).`);
+} finally { await browser.close(); server.kill(); }

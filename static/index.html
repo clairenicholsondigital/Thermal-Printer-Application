@@ -1,115 +1,67 @@
 <!doctype html>
 <html lang="en-GB">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="thermal-token" content="__TOKEN__">
-  <meta name="description" content="Prepare PDFs and images for a monochrome thermal printer, locally on your Raspberry Pi.">
-  <title>Thermal Prep</title>
-  <link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script><script src="/static/printer.js" defer></script><script src="/static/updates.js" defer></script>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="thermal-token" content="__TOKEN__">
+<meta name="description" content="Prepare PDFs and images for the Rongta F11 thermal printer, locally on your Raspberry Pi.">
+<title>Thermal Prep</title>
+<link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script><script src="/static/printer.js" defer></script><script src="/static/updates.js" defer></script>
 </head>
 <body>
-<header class="topbar"><div class="brand"><span class="brand-icon" aria-hidden="true">▤</span><div>Thermal Prep<small>PDF or image → paper</small></div></div><span class="local"><span></span>Runs on your Pi</span></header>
+<header><div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 2h12v6H6zM4 8h16v11h-4v-6H8v6H4zM9 15h6v7H9z"/></svg><div>Thermal Prep</div></div>
+<button id="help-open" class="icon" aria-label="Help" aria-haspopup="dialog" aria-controls="help-panel" aria-expanded="false"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5M12 16v1"/></svg></button></header>
 <main>
-  <div class="intro"><div><p class="eyebrow">A little preparation. A better print.</p><h1>Upload. Prepare. Print.</h1><p>Your PDF, JPG or PNG, prepared automatically for your Rongta F11.</p></div><div class="profile">Your printer profile<strong>A4 · 203 DPI</strong><span>For your Rongta F11 artwork</span></div></div>
-  <div class="workspace">
-    <aside class="controls" aria-label="Document and conversion settings">
-      <section class="panel upload-panel"><h2><span class="step">1</span>Upload your file</h2>
-        <label class="dropzone" id="dropzone" for="file"><span class="upload-icon" aria-hidden="true">↑</span><strong>Choose a PDF or image</strong><span>or drop it here</span><small>PDF · JPG · PNG · up to 25 MB</small><input id="file" type="file" accept="application/pdf,image/jpeg,image/png,.pdf,.jpg,.jpeg,.png"></label>
-        <div id="document" hidden><div class="document-title"><span aria-hidden="true">▤</span><strong id="filename"></strong><button id="clear" class="icon-button" title="Remove document" aria-label="Remove document">×</button></div><div class="page-select"><label for="page">Page to prepare</label><select id="page"></select></div><p class="hint" id="page-note">Downloads contain the selected page.</p></div>
-      </section>
-      <section class="panel"><h2><span class="step">2</span>Prepared automatically</h2>
-        <p class="hint">Fits to A4, keeps the correct proportions and prepares black-and-white detail at 203 DPI.</p><details><summary>Adjust the result</summary><fieldset id="settings" disabled><legend class="sr-only">Conversion settings</legend>
-          <label for="preset">Start with a preset</label><select id="preset"><option value="diagram">Detailed images &amp; diagrams</option><option value="detail-light">Detailed image · lighter shading</option><option value="text">Text and line drawings</option><option value="photo">Photos and shading</option><option value="wiring">Coloured wiring (no shaded parts)</option></select>
-          <p class="hint" id="preset-hint">Dithering keeps shading and small labels. Start here for detailed images.</p>
-          <div class="two-columns"><div><label for="paper">Paper</label><select id="paper"><option value="a4">A4</option></select></div><div><label for="dpi">Resolution</label><select id="dpi"><option value="203">203 DPI</option></select></div></div>
-          <label for="orientation">Page orientation</label><select id="orientation"><option value="auto">Automatic best fit</option><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select>
-          <label class="check"><input id="crop" type="checkbox" checked><span>Remove white margins</span></label>
-          <div class="two-columns"><div><label for="rotation">Rotate artwork</label><select id="rotation"><option value="0">No rotation</option><option value="90">90° clockwise</option><option value="180">180°</option><option value="270">90° anticlockwise</option></select></div><div><label for="margin">Border (mm)</label><input id="margin" type="number" min="3" max="25" step="1" value="8"></div></div>
-          <p class="hint">Start with an 8 mm border. Try 5 mm only after checking the paper feeds straight and nothing clips. Enlarge small labels before adding darkness.</p><details><summary>Fine-tune the image</summary>
-            <label for="mode">Black-and-white method</label><select id="mode"><option value="dither">Detail-preserving dots</option><option value="threshold">Solid black and white</option></select>
-            <p class="hint">Dots preserve shading. Solid black and white can sharpen text but may hide pale details.</p>
-            <div id="threshold-control" hidden><label for="threshold">Black cut-off <output id="threshold-value">170</output></label><input id="threshold" type="range" min="1" max="254" value="170"><p class="hint">Start at 170 for clean line art. Compare 150 or 190 if needed; higher values make more pixels black.</p></div>
-            <label for="brightness">Brightness <output id="brightness-value">1.00</output></label><input id="brightness" type="range" min="0.6" max="1.6" step="0.05" value="1">
-            <p class="hint">If shaded parts look too dark, try brightness 1.10 before increasing printer density.</p><label for="contrast">Contrast <output id="contrast-value">1.00</output></label><input id="contrast" type="range" min="0.6" max="1.8" step="0.05" value="1">
-            <label class="check"><input id="coloured_lines" type="checkbox"><span>Darken coloured lines</span></label><p class="hint">For coloured wires only. Leave off for shaded components: dark fills can hide their labels.</p>
-            <label class="check"><input id="sharpen" type="checkbox" checked><span>Gently sharpen edges</span></label>
-          </details>
-          <button class="primary" id="convert" type="button">Apply now <span aria-hidden="true">↗</span></button>
-          <p class="hint action-note">Changes apply automatically.</p>
-        </fieldset></details>
-      </section>
-    </aside>
-    <section class="preview-panel" aria-label="Preview and download">
-      <div class="preview-heading"><div><h2>Your print, before you print.</h2><p id="preview-subtitle">Original on the left. Prepared pixels on the right.</p></div><div class="zoom-controls" role="group" aria-label="Preview zoom"><button id="fit" class="active" aria-pressed="true" disabled>Fit</button><button id="actual" aria-pressed="false" disabled>1:1 pixels</button><button id="double" aria-pressed="false" disabled>2×</button></div></div>
-      <div id="status" role="status" aria-live="polite">Choose a PDF, JPG or PNG to get started.</div>
-      <div id="error" role="alert" hidden></div>
-      <div id="empty" class="empty"><div class="paper-illustration" aria-hidden="true"><div class="paper-mark">PDF</div><div class="ink-line long"></div><div class="ink-line"></div><div class="dot-grid"></div><div class="ink-line short"></div></div><h3>Less guesswork.<br>More useful printouts.</h3><p>Crop the empty space, keep the important details<br>and inspect the black-and-white result.</p><span class="empty-tag">No printing until you are ready</span></div>
-      <div id="comparison" hidden><div class="preview-grid"><figure><figcaption><span>Original</span><small>Colour source</small></figcaption><div class="image-well original-well"><img id="original" alt="Original selected page or image"></div></figure><figure><figcaption><span>Prepared</span><small id="prepared-label">Monochrome</small></figcaption><div class="image-well" id="output-well"><img id="prepared" alt="Prepared monochrome page, the image passed into the print driver"></div></figure></div>
-        <div class="metrics"><div><span>Output size</span><strong id="dimensions">-</strong></div><div><span>Paper</span><strong id="paper-info">-</strong></div><div><span>Black coverage</span><strong id="coverage">-</strong></div></div>
-        <details id="comparison-tools"><summary>Save paper: compare a detail on one sheet</summary>
-          <p>Choose a position within the prepared page (0% = left/top, 100% = right/bottom). Three 60 mm crops compare dots at brightness 1.00 and 1.10, and threshold 170, at the same scale and printer density.</p>
-          <label>Horizontal position % <input id="detail-x" type="number" min="0" max="100" value="50"></label>
-          <label>Vertical position % <input id="detail-y" type="number" min="0" max="100" value="50"></label>
-          <button id="make-comparison" class="secondary">Preview comparison sheet</button>
-          <button id="normal-page" class="secondary">Return to full page</button>
-        </details>
-        <div id="warnings" class="warnings" hidden></div>
-      </div>
-      <details class="export-options"><summary>Save a prepared copy</summary><div class="download-bar"><div><h3>Ready to keep?</h3><p id="download-note">Downloads become available after conversion.</p></div><div class="download-actions"><a id="download-png" class="secondary disabled" aria-disabled="true">Download PNG</a><a id="download-pdf" class="primary disabled" aria-disabled="true">Download PDF <span aria-hidden="true">↓</span></a></div></div>
-      </details><p class="print-note"><strong>Prepared preview.</strong> It shows the image passed into the print driver. Paper, printer settings and the connection still affect the physical result.</p>
-    </section>
-  </div>
-  <section class="panel printer-panel" aria-label="Bluetooth printer">
-    <div class="printer-title"><div><p class="eyebrow">From preview to paper</p><h2><span class="step">3</span>Connect &amp; print</h2></div><span class="connection-badge" id="connection-badge">Not connected</span></div>
-    <p>First Pi trial: turn on the F11 and close other printer apps. Connect, then run a check without printing. Load paper only when you are ready to print one sheet.</p>
-    <div class="printer-toolbar"><button id="check-page" class="secondary" disabled>Check this page without printing</button><button id="check-test" class="secondary">Check test pattern without printing</button></div>
-    <p id="readiness-message" class="hint">The check runs the real driver and opens Bluetooth, but sends no print data and feeds no paper. It cannot confirm paper loading or physical print quality.</p>
-    <div class="printer-print-actions"><button type="button" id="connect-printer" class="secondary">Connect F11</button><button type="button" id="print-page" class="primary" disabled>Print</button></div>
-    <p class="hint" id="print-requirements">Upload a file to prepare your first print.</p>
-    <p class="hint" id="quality-summary">Moderate density · loose A4 sheet</p>
-    <p class="hint" id="paired-status">Your F11 is remembered. Connect once to check it is ready.</p>
-    <details><summary>Print quality, paper &amp; setup</summary>
-      <div class="printer-driver" id="driver-status">Checking the F11 driver…</div>
-      <p class="hint">The recommended quality settings are applied automatically. Bluetooth uses the working script’s transfer settings. Each print opens a fresh connection and disconnects when the transfer ends.</p>
-      <div class="printer-toolbar"><button type="button" id="scan-printers" class="secondary">Find a different F11</button><button type="button" id="refresh-printer" class="quiet">Refresh status</button></div>
-      <label for="printer-device">Nearby or remembered devices</label><select id="printer-device"><option value="">Scan to find your F11</option></select>
-      <label for="printer-address">F11 Bluetooth address</label><input id="printer-address" type="text" value="E2:BF:FB:66:30:50" spellcheck="false" autocomplete="off" maxlength="17">
-      <label for="printer-density">Print density</label><select id="printer-density"><option value="1">Light · 1</option><option value="8" selected>Moderate · 8 · recommended starting point</option><option value="15">Dark · 15 · working-script comparison</option></select>
-      <p class="hint">Start at 8 for small labels and gaps. Try 15 only if too faint, or 1 if ink fills fine gaps. Density changes the printed darkness, not the preview.</p>
-      <label for="printer-media">Paper loaded</label><select id="printer-media"><option value="101">Loose A4 sheet</option><option value="103">Folded / black-marked A4 paper</option></select>
-      <div hidden>
-        <input id="printer-channel" type="number" value="1">
-        <select id="printer-mode"><option value="5">Default</option></select>
-        <select id="printer-chunk"><option value="256">256</option></select>
-        <select id="printer-pause"><option value="50">50 ms</option></select>
-      </div>
-      <div class="printer-toolbar"><button type="button" id="pair-printer" class="secondary">Pair &amp; remember</button><button type="button" id="disconnect-printer" class="quiet" disabled>Disconnect</button><button type="button" id="save-printer" class="quiet">Save printer</button></div>
-      <div class="printer-toolbar"><button type="button" id="print-test" class="secondary" disabled>Print one A4 test sheet</button><a href="/api/printer/test-page.png" target="_blank" rel="noopener" class="quiet">View test pattern</a></div><p class="hint">The test has small marks but uses one whole A4 sheet. Check it first; do not start a detailed image if it is blank or distorted.</p>
-    </details>
-    <div id="printer-message" role="status" aria-live="polite">No printer operation is running.</div><div id="printer-error" role="alert" hidden></div>
-    <div id="pairing-question" hidden><strong id="pairing-message"></strong><div class="printer-toolbar"><input id="pairing-value" type="password" autocomplete="off" aria-label="Printer pairing PIN or passkey"><button id="pairing-submit" class="primary">Submit PIN</button><button id="pairing-reject" class="secondary">Cancel pairing</button></div></div>
-    <div class="transfer-row" id="transfer-row" hidden><progress id="transfer-progress" max="100" value="0" aria-label="Bluetooth data transfer progress"></progress><button id="cancel-printer" class="secondary">Cancel operation</button></div>
-    <div id="paper-check" class="warnings" hidden><p id="paper-check-message"></p><button id="paper-ready" class="secondary">Confirm paper is ready</button></div>
-    <p id="config-warning" class="warnings" hidden></p>
-    <div id="print-outcome" hidden><strong>Check your page</strong><div class="printer-toolbar"><button data-outcome="visible" class="secondary">Printed correctly</button><button data-outcome="blank" class="secondary">Blank sheet</button><button data-outcome="no-response" class="secondary">No response</button><button data-outcome="distorted" class="secondary">Distorted print</button></div><p id="outcome-message" class="hint"></p></div>
-    <div class="printer-footer"><a id="printer-diagnostics" class="quiet" href="/api/printer/diagnostics" download="thermal-prep-diagnostics.json">Download diagnostics</a><span>Driver settings, transfer progress and raw replies. Your source PDF is not included.</span></div>
-  </section>
-  <section class="panel printer-panel" aria-label="Application updates">
-    <details><summary>App updates · <span id="app-version">__VERSION__</span></summary>
-      <p class="hint">Updates come directly from this app’s GitHub releases. No update installs until you choose it. Finish printing before updating.</p>
-      <div class="printer-toolbar"><button id="check-updates" class="secondary">Check for updates</button><button id="install-update" class="primary" disabled>Update &amp; restart app</button><button id="restore-update" class="quiet" disabled>Restore previous version</button></div>
-      <p id="update-message" role="status" aria-live="polite"></p><pre id="release-notes"></pre>
-    </details>
-  </section>
-  <footer><span>Files stay on this device. Use × beside the filename to clear the document and its previews.</span><span>Thermal Prep · v__VERSION__</span></footer>
+<div id="update-banner" class="update-banner" hidden><p id="update-banner-text" role="status">An update is available. Restart to apply the update.</p><button id="update-now" class="primary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Restart</button></div>
+<div class="setup-bar">
+<button id="printer-open" class="chip" aria-haspopup="dialog" aria-controls="printer-panel" aria-expanded="false"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9V3h12v6M6 17H3V9h18v8h-3M6 13h12v8H6z"/></svg><span class="chip-text"><span class="chip-name">Printer</span><span id="printer-chip-label">Checking…</span></span><svg class="i chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+<button id="paper-open" class="chip" aria-haspopup="dialog" aria-controls="paper-panel" aria-expanded="false"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6zM15 3v4h4"/></svg><span class="chip-text"><span class="chip-name">Paper</span><span id="paper-chip-label">A4 sheets</span></span><svg class="i chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+</div>
+<div class="workspace">
+<div class="controls-panel">
+<section class="document" aria-label="Your document">
+<label class="dropzone" id="dropzone" for="file"><span class="dropzone-button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></svg>Choose a file</span><span class="hint">or drop it here · PDF, JPG or PNG · up to 25 MB</span><input id="file" type="file" accept="application/pdf,image/jpeg,image/png,.pdf,.jpg,.jpeg,.png"></label>
+<div id="document" hidden>
+<div class="section-title"><p id="filename" class="filename"></p><button id="clear" class="quiet change" aria-label="Choose a different document"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h13l-3-3M20 17H7l3 3"/></svg>Change</button></div>
+<div class="pager" id="page-row"><button id="page-prev" class="icon" aria-label="Previous page"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18 9 12l6-6"/></svg></button><label for="page">Page</label><input type="number" id="page" value="1" min="1" max="100" inputmode="numeric"><span id="page-count"></span><button id="page-next" class="icon" aria-label="Next page"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button></div>
+</div>
+<details id="adjust" hidden><summary><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1M15 4v4M9 10v4M17 16v4"/></svg>Adjust</summary><fieldset id="settings" class="fields" disabled><legend class="sr-only">Adjust the page</legend>
+<fieldset class="looks"><legend>Looks like</legend>
+<label class="look"><input type="radio" name="look" value="text"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 10h16M4 14h10M4 18h12"/></svg><span>Text &amp; music</span></label>
+<label class="look"><input type="radio" name="look" value="diagram" checked><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l5-12 4 8 3-5 4 9z"/></svg><span>Drawings</span></label>
+<label class="look"><input type="radio" name="look" value="photo"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 6M15 9h.01"/></svg><span>Photo</span></label>
+</fieldset>
+<label class="tone">Lighter or darker<input id="tone" type="range" min="-3" max="3" step="1" value="0" aria-valuetext="Normal"><span class="tone-ends" aria-hidden="true"><span>Lighter</span><span>Darker</span></span></label>
+<input id="brightness" type="hidden" value="1"><input id="contrast" type="hidden" value="1"><input id="threshold" type="hidden" value="170"><input id="mode" type="hidden" value="dither"><input id="paper" type="hidden" value="a4"><input id="dpi" type="hidden" value="203">
+<details id="more"><summary>More options</summary><div class="fields">
+<div class="field-pair"><label>Turn the page<select id="orientation"><option value="auto">Best fit</option><option value="portrait">Upright</option><option value="landscape">Sideways</option></select></label><label>Rotate<select id="rotation"><option value="0">No</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select></label></div>
+<label>White border (mm)<input id="margin" type="number" min="3" max="25" step="1" value="8" inputmode="numeric"></label>
+<label class="check"><input id="clean_background" type="checkbox" checked>Clean up paper background</label>
+<label class="check"><input id="crop" type="checkbox" checked>Trim white edges</label>
+<label class="check"><input id="sharpen" type="checkbox" checked>Sharpen fine detail</label>
+<label class="check"><input id="coloured_lines" type="checkbox">Darken coloured lines</label>
+<details id="comparison-tools"><summary>Compare darkness on one sheet</summary><p class="hint">Prints three 60 mm crops of one spot side by side (normal, lighter, crisp text) so you can choose before printing the whole page. 0% is the left or top edge.</p>
+<div class="field-pair"><label>Across (%)<input id="detail-x" type="number" min="0" max="100" value="50"></label><label>Down (%)<input id="detail-y" type="number" min="0" max="100" value="50"></label></div>
+<div class="row"><button id="make-comparison" class="secondary">Show comparison sheet</button><button id="normal-page" class="quiet">Back to the full page</button></div></details>
+</div></details>
+</fieldset></details>
+</section>
+<section id="print-guide" class="guide" hidden aria-label="Before you print"><p class="guide-line"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h12v7H6zM12 9v9M8 14l4 4 4-4M4 22h16"/></svg><span id="guide-paper">Load one A4 sheet, shiny side to the print head.</span></p>
+<div id="warnings" class="heavy-note" hidden></div>
+<div id="heavy-note" class="heavy-note" hidden><p id="heavy-text">This page is very detailed and may print squashed.</p><button id="heavy-clean" class="secondary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1M15 4v4M9 10v4M17 16v4"/></svg>Make it lighter</button></div></section>
+<div id="print-bar" hidden><button id="print-page" class="primary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9V3h12v6M6 17H3V9h18v8h-3M6 13h12v8H6z"/></svg><span id="print-label">Print</span></button><p id="print-requirements" class="hint" hidden></p></div>
+<section id="recovery" class="outcome" hidden aria-labelledby="outcome-title"><h2 id="outcome-title">Printing…</h2><p id="outcome-text"></p><progress id="printing-progress" aria-label="Printing" hidden></progress>
+<div id="outcome-choices" class="outcome-choices four"><button data-outcome="visible" id="outcome-ok" class="secondary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>Fine</button><button data-outcome="stuck" id="outcome-stuck" class="secondary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20zM12 10v5M12 18v.5"/></svg>Stuck</button><button data-outcome="blank" id="outcome-blank" class="secondary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6zM15 3v4h4M3 3l18 18"/></svg>Blank</button><button data-outcome="distorted" id="outcome-squashed" class="secondary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h16M4 15h16M12 3v4M12 21v-4M9 5l3 2 3-2M9 19l3-2 3 2"/></svg>Squashed</button></div>
+<div id="outcome-next" class="outcome-next" hidden><button id="outcome-back" class="icon" aria-label="Back"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18 9 12l6-6"/></svg></button><button id="paper-ready" class="primary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg><span id="paper-label">Paper is clear</span></button></div></section>
+</div>
+<section class="preview" aria-label="Preview"><div class="preview-bar"><select id="view" aria-label="Preview"><option value="prepared">As it will print</option><option value="original">Original</option></select><button id="zoom" class="icon" aria-pressed="false" aria-label="Show actual size"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path id="zoom-icon" d="M8 3H3v5M16 3h5v5M21 16v5h-5M8 21H3v-5"/></svg></button><button id="save-open" class="icon" aria-label="Save a copy" aria-haspopup="dialog" aria-controls="downloads" aria-expanded="false" title="Save a copy" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h12l4 4v14H3V3zM7 3v6h9V3M7 21v-8h10v8"/></svg></button></div>
+<div id="paper-well" class="paper-well"><div id="preview-empty"><svg viewBox="0 0 80 100" aria-hidden="true"><path d="M10 2h60v96H10z"/><path class="lines" d="M22 25h36M22 35h28M22 45h36M22 65h20M22 75h36"/></svg><p>Your page will appear here.</p></div><img id="prepared" hidden alt="The page as it will print"><img id="original" hidden alt="Your original page"></div></section>
+</div>
+<div id="feedback" class="feedback"><p id="status" role="status" aria-live="polite"></p><p id="error" class="error" role="alert" hidden></p><progress id="transfer-progress" hidden max="100" value="0" aria-label="Sending to printer"></progress><button id="cancel-printer" class="secondary" hidden>Cancel</button></div>
 </main>
-<dialog id="print-review" aria-labelledby="review-title">
-  <h2 id="review-title">Check before printing</h2>
-  <img id="review-thumbnail" alt="Selected page to print" width="180">
-  <p id="review-summary"></p><p id="review-warning" class="warnings" hidden></p>
-  <label><input id="review-paper" type="checkbox"> The correct thermal paper is loaded, printing side upwards.</label>
-  <label id="review-quality-label" hidden><input id="review-quality" type="checkbox"> I inspected the detail and want to print despite the warnings.</label>
-  <div class="printer-toolbar"><button id="review-inspect" class="secondary">Inspect detail</button><button id="review-cancel" class="secondary">Cancel</button><button id="review-print">Print one sheet</button></div>
-</dialog>
+<dialog id="printer-panel" class="drawer" aria-labelledby="printer-panel-title"><div class="drawer-heading"><h2 id="printer-panel-title">Printer</h2><button id="printer-close" class="icon" aria-label="Close printer settings"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><div class="drawer-content"><p class="hint">Turn on the F11 and close any other printer apps. The app connects for each print and disconnects afterwards.</p><div id="driver-status" class="hint">Checking the F11 driver…</div><label>Printer<select id="printer-device"><option value="">Your saved F11</option></select></label><div class="row"><button id="scan-printers" class="secondary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14zM20 20l-4-4"/></svg>Find printers</button><button id="connect-printer" class="primary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10-5 5V2l5 5L7 17"/></svg>Connect</button></div><p id="paired-status" class="hint" role="status" aria-live="polite"></p><div id="pairing-question" class="notice" hidden><strong id="pairing-message"></strong><div class="row"><input id="pairing-value" type="password" autocomplete="off" aria-label="Printer PIN or passkey"><button id="pairing-submit" class="primary">Submit PIN</button><button id="pairing-reject" class="quiet">Cancel</button></div></div><details id="printer-advanced"><summary>Printer address</summary><label>Bluetooth address<input id="printer-address" type="text" value="E2:BF:FB:66:30:50" spellcheck="false" autocomplete="off" maxlength="17"></label><div class="row"><button id="pair-printer" class="secondary">Pair &amp; remember</button><button id="disconnect-printer" class="quiet">Disconnect</button><button id="refresh-printer" class="quiet"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Refresh</button></div><div hidden><input id="printer-channel" type="number" value="1"><select id="printer-mode"><option value="5">Default</option></select><select id="printer-chunk"><option value="256">256</option></select><select id="printer-pause"><option value="50">50 ms</option></select></div></details></div></dialog>
+<dialog id="paper-panel" class="drawer" aria-labelledby="paper-panel-title"><div class="drawer-heading"><h2 id="paper-panel-title">Paper</h2><button id="paper-close" class="icon" aria-label="Close paper settings"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><div class="drawer-content"><fieldset class="paper-choice"><legend>Paper in the printer</legend><label class="choice"><input type="radio" name="media" value="101" checked><span><strong>Loose A4 sheets</strong><span class="hint">One sheet at a time. Each page comes all the way out.</span></span></label><label class="choice"><input type="radio" name="media" value="103"><span><strong>Folded paper pack</strong><span class="hint">A folded A4 pack that feeds through. Tear pages off at the fold.</span></span></label></fieldset><label>Print darkness<select id="printer-density"><option value="1">Light</option><option value="8" selected>Normal</option><option value="15">Dark</option></select></label><p id="paper-status" class="hint" role="status" aria-live="polite"></p></div></dialog>
+<dialog id="help-panel" class="drawer" aria-labelledby="help-panel-title"><div class="drawer-heading"><h2 id="help-panel-title">Help</h2><button id="help-close" class="icon" aria-label="Close help"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><div class="drawer-content"><p>Use A4 thermal paper, shiny side to the print head. A lost connection never resends a page.</p><div class="row"><button id="print-test" class="quiet"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM4 10h16M10 4v16"/></svg>Print a test page</button><a id="printer-diagnostics" class="quiet button-link" href="/api/printer/diagnostics" download="thermal-prep-diagnostics.json"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Save a problem report</a></div><details id="checks"><summary>Check the printer without printing</summary><p id="readiness-message" class="hint">Runs the real driver and opens Bluetooth, but sends nothing to print and feeds no paper.</p><div class="row"><button id="check-page" class="secondary">Check this page</button><button id="check-test" class="secondary">Check the test page</button></div><a href="/api/printer/test-page.png" target="_blank" rel="noopener" class="quiet button-link">View the test page</a></details><details id="update-settings"><summary>App updates</summary><div class="row"><button id="check-updates" class="quiet"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Check for updates</button><button id="install-update" class="quiet" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Restart to update</button><button id="restore-update" class="quiet" disabled>Go back to the previous version</button></div><p id="update-message" class="hint" role="status" aria-live="polite"></p><pre id="release-notes"></pre></details></div><footer class="drawer-footer"><p>Thermal Prep <span id="app-version">__VERSION__</span></p><p>Files stay on this Pi. Change clears the document and its previews.</p></footer></dialog>
+<dialog id="downloads" class="save-dialog" aria-labelledby="save-title"><div class="dialog-heading"><h2 id="save-title">Save a copy</h2><button id="save-close" class="icon" aria-label="Close save options"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p id="download-note" class="hint"></p><div class="row"><a id="download-png" class="secondary button-link disabled" aria-disabled="true"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 6M15 9h.01"/></svg>Save as a picture</a><a id="download-pdf" class="secondary button-link disabled" aria-disabled="true"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg>Save as a PDF</a></div></dialog>
+<dialog id="print-review" class="save-dialog" aria-labelledby="review-title"><h2 id="review-title">Print anyway?</h2><p id="review-warning"></p><img id="review-thumbnail" alt="The page to print" width="160"><label class="check"><input id="review-quality" type="checkbox">I’ve checked the detail and want to print it</label><div class="row"><button id="review-inspect" class="quiet">Look closer</button><button id="review-cancel" class="secondary">Not now</button><button id="review-print" class="primary"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9V3h12v6M6 17H3V9h18v8h-3M6 13h12v8H6z"/></svg>Print</button></div></dialog>
 </body>
 </html>

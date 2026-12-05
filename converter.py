@@ -11,7 +11,7 @@ import re
 import subprocess
 import warnings
 
-from PIL import ImageFont, ImageDraw, Image, ImageChops, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
+from PIL import ImageFont, ImageDraw, Image, ImageChops, ImageEnhance, ImageFilter, ImageMath, ImageOps, UnidentifiedImageError
 from reportlab.pdfgen import canvas
 from reportlab.lib.utils import ImageReader
 
@@ -70,6 +70,7 @@ class Settings:
     contrast: float = 1
     coloured_lines: bool = False
     sharpen: bool = True
+    clean_background: bool = False
 
     @classmethod
     def parse(cls, data, pages):
@@ -86,7 +87,7 @@ class Settings:
             v = values[key]
             if type(v) not in (int, float) or not math.isfinite(v):
                 raise ConversionError(f"Invalid {key}.")
-        for key in ("crop", "coloured_lines", "sharpen"):
+        for key in ("crop", "coloured_lines", "sharpen", "clean_background"):
             if type(values[key]) is not bool:
                 raise ConversionError(f"Invalid {key}.")
         for key in ("paper", "orientation", "mode"):
@@ -150,6 +151,28 @@ def render_page(source, page, directory):
         return im.convert("RGB")
 
 
+PAPER_WINDOW = 29      # about 240 px at 1/8 scale: larger than a solid block, so blocks are not bleached
+DARKEST_PAPER = 96     # never treat anything darker than this as paper
+WHITE_FROM = 232       # after levelling, lighter than this is paper
+
+
+def _divide(grey, level):
+    """grey * 255 / level, capped at 255. Pillow 9.4 (Bookworm) has ImageMath.eval; newer Pillow
+    removed it in favour of unsafe_eval with the same expression language."""
+    run = getattr(ImageMath, "unsafe_eval", None) or ImageMath.eval
+    return run("convert(min(a * 255 / b, 255), 'L')", a=grey, b=level)
+
+
+def clean_paper_background(grey):
+    """Level room lighting on a photo of a white page so the paper prints white, not as dots.
+    Ink is kept: each pixel is divided by the local paper brightness, then only near-white snaps to white."""
+    small = grey.resize((max(1, -(-grey.width // 8)), max(1, -(-grey.height // 8))), Image.Resampling.BOX)
+    small = small.filter(ImageFilter.MaxFilter(PAPER_WINDOW))
+    small = small.point(lambda v: max(v, DARKEST_PAPER)).filter(ImageFilter.GaussianBlur(2))
+    level = small.resize(grey.size, Image.Resampling.BILINEAR)
+    return _divide(grey, level).point(lambda v: 255 if v >= WHITE_FROM else v)
+
+
 def prepare_image(original, settings):
     image = original.convert("RGB")
     warnings = []
@@ -187,6 +210,8 @@ def prepare_image(original, settings):
         grey = ImageChops.darker(ImageChops.darker(r, g), b)
     else:
         grey = ImageOps.grayscale(image)
+    if settings.clean_background:
+        grey = clean_paper_background(grey)
     grey = ImageEnhance.Brightness(grey).enhance(settings.brightness)
     grey = ImageEnhance.Contrast(grey).enhance(settings.contrast)
     if settings.sharpen:

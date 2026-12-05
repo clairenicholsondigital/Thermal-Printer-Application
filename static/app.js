@@ -1,100 +1,171 @@
 'use strict';
+// Thermal Prep interface: one screen. Choose a page, load paper, Print, say how it came out.
+// The local server owns preparation, Bluetooth, the paper check and every safety rule; this file only asks.
 const $ = id => document.getElementById(id);
 const token = document.querySelector('meta[name="thermal-token"]').content;
 let appUpdating = false;
-let job = null, result = null, busy = false, dirty = false, zoom = 0, preparationTimer = null;
-const fields = ['paper','dpi','orientation','rotation','crop','margin','mode','threshold','brightness','contrast','coloured_lines','sharpen'];
-function message(text, spinning=false) { $('status').textContent=text; $('status').classList.toggle('busy',spinning); }
-function fail(error) { $('error').textContent=error.message || String(error); $('error').hidden=false; }
-function clearError() { $('error').hidden=true; }
-function downloads(enabled) {
-  document.dispatchEvent(new Event('preview-state'));
-  for (const id of ['download-png','download-pdf']) { const el=$(id); el.classList.toggle('disabled',!enabled); el.setAttribute('aria-disabled',String(!enabled)); el.tabIndex=enabled?0:-1; if(!enabled)el.removeAttribute('href'); }
-  if(enabled && result) { $('download-png').href=result.base+'thermal.png?download=1'; $('download-pdf').href=result.base+'thermal.pdf?download=1'; $('download-png').download='thermal-prepared.png'; $('download-pdf').download='thermal-prepared.pdf'; }
-}
-function setBusy(value) { busy=value; $('settings').disabled=value || !job; $('file').disabled=value; $('clear').disabled=value; $('page').disabled=value; $('convert').textContent=value?'Preparing preview…':'Update preview ↗'; document.dispatchEvent(new Event('preview-state')); }
-function settings() {
-  return {page:Number($('page').value),paper:$('paper').value,dpi:Number($('dpi').value),orientation:$('orientation').value,rotation:Number($('rotation').value),crop:$('crop').checked,margin:Number($('margin').value),mode:$('mode').value,threshold:Number($('threshold').value),brightness:Number($('brightness').value),contrast:Number($('contrast').value),coloured_lines:$('coloured_lines').checked,sharpen:$('sharpen').checked};
-}
-function updateLabels() { for(const name of ['brightness','contrast'])$(name+'-value').value=Number($(name).value).toFixed(2); $('threshold-value').value=$('threshold').value; $('threshold-control').hidden=$('mode').value!=='threshold'; }
-function markDirty() { updateLabels(); if(!job || busy)return; dirty=true; downloads(false); message('Applying your adjustments…'); $('download-note').textContent='Preparing your changes…'; clearTimeout(preparationTimer); preparationTimer=setTimeout(convert,500); }
+let job = null, result = null, busy = false, dirty = false, preparationTimer = null, actualSize = false;
+const PAPER = {101:{chip:'A4 sheets',name:'Loose A4 sheets'},103:{chip:'Folded pack',name:'Folded paper pack'}};
+
+function message(text) { $('status').textContent = text; }
+function fail(error) { $('error').textContent = error.message || String(error); $('error').hidden = false; }
+function clearError() { $('error').hidden = true; }
 async function api(path, body, extra={}) {
-  const response=await fetch(path,{method:'POST',headers:{'X-Thermal-Token':token,...extra},body});
-  let data; try {data=await response.json();} catch {throw new Error('The app did not respond. Check that Thermal Prep is still running.');}
-  if(!response.ok)throw new Error(data.error || 'The request failed.'); return data;
+  const response = await fetch(path, {method:'POST', headers:{'X-Thermal-Token':token, ...extra}, body});
+  let data; try { data = await response.json(); } catch { throw new Error('The app did not respond. Check that Thermal Prep is still running.'); }
+  if (!response.ok) throw new Error(data.error || 'The request failed.');
+  return data;
+}
+function lookValue() { return document.querySelector('input[name=look]:checked')?.value || 'diagram'; }
+function setLook(value) { (document.querySelector(`input[name=look][value="${value}"]`) || document.querySelector('input[name=look][value="diagram"]')).checked = true; }
+function mediaValue() { return Number(document.querySelector('input[name=media]:checked')?.value || 101); }
+function setMedia(value) { (document.querySelector(`input[name=media][value="${value}"]`) || document.querySelector('input[name=media][value="101"]')).checked = true; }
+function loose() { return mediaValue() !== 103; }
+
+// "Lighter or darker" is one control: brightness for pictures, the black cut-off for text.
+function toneChanged() {
+  const tone = Number($('tone').value);
+  $('brightness').value = String(Math.round((1 - 0.08 * tone) * 100) / 100);
+  $('threshold').value = String(170 + 15 * tone); $('contrast').value = '1';
+  $('mode').value = lookValue() === 'text' ? 'threshold' : 'dither';
+  $('tone').setAttribute('aria-valuetext', tone === 0 ? 'Normal' : tone < 0 ? `Lighter ${-tone}` : `Darker ${tone}`);
+}
+function settings() {
+  toneChanged();
+  return {page:Number($('page').value), paper:'a4', dpi:203, orientation:$('orientation').value, rotation:Number($('rotation').value),
+    crop:$('crop').checked, margin:Number($('margin').value), mode:$('mode').value, threshold:Number($('threshold').value),
+    brightness:Number($('brightness').value), contrast:Number($('contrast').value), coloured_lines:$('coloured_lines').checked,
+    sharpen:$('sharpen').checked, clean_background:$('clean_background').checked};
+}
+
+// Friendly document name: "Screenshot_20261205_143957_com_android_chrome_Chrome.jpg" → "Screenshot · 5 Dec".
+const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function friendlyName(name) {
+  if (!name) return '';
+  const base = name.replace(/\.(pdf|jpe?g|png)$/i, '');
+  const dated = base.match(/^(Screenshot|IMG|PXL|Photo|Scan)[_-]?(\d{4})(\d{2})(\d{2})/i);
+  if (dated) { const kind = /^screenshot/i.test(dated[1]) ? 'Screenshot' : /^scan/i.test(dated[1]) ? 'Scan' : 'Photo'; return `${kind} · ${Number(dated[4])} ${MONTHS[Number(dated[3]) - 1] || ''}`.trim(); }
+  return base.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function downloads(enabled) {
+  for (const id of ['download-png','download-pdf']) { const el = $(id); el.classList.toggle('disabled', !enabled); el.setAttribute('aria-disabled', String(!enabled)); el.tabIndex = enabled ? 0 : -1; if (!enabled) el.removeAttribute('href'); }
+  if (enabled && result) { $('download-png').href = result.base + 'thermal.png?download=1'; $('download-pdf').href = result.base + 'thermal.pdf?download=1'; $('download-png').download = 'thermal-prepared.png'; $('download-pdf').download = 'thermal-prepared.pdf'; }
+  $('download-note').textContent = enabled && result ? `Page ${result.settings.page}, exactly as it will print.` : 'Available once the page is ready.';
+  document.dispatchEvent(new Event('preview-state'));
+}
+function setBusy(value) { busy = value; $('settings').disabled = value || !job; $('file').disabled = value; $('clear').disabled = value; documentControls(); document.dispatchEvent(new Event('preview-state')); }
+function documentControls() {
+  document.body.classList.toggle('has-document', !!job);
+  const pages = job ? job.pages : 1, page = Number($('page').value) || 1;
+  $('page-row').hidden = !job || pages <= 1;
+  $('page-prev').disabled = busy || page <= 1; $('page-next').disabled = busy || page >= pages; $('page').disabled = busy;
+  $('save-open').hidden = !result; $('save-open').disabled = busy || dirty || !result;
+  $('preview-empty').hidden = !!result;
+  const original = $('view').value === 'original';
+  $('prepared').hidden = !result || original; $('original').hidden = !result || !original;
+  $('prepared').classList.toggle('outdated', dirty);
+  const chip = PAPER[mediaValue()]; $('paper-chip-label').textContent = chip.chip; $('paper-open').setAttribute('aria-label', `Paper: ${chip.name}. Change paper`);
+  $('guide-paper').textContent = loose() ? 'Load one A4 sheet, shiny side to the print head.' : 'Check the folded pack can feed freely.';
+}
+// Changes apply by themselves (the server prepares the page again).
+function markDirty(delay=400) {
+  if (!job || busy) return;
+  dirty = true; downloads(false); documentControls(); message('Updating the preview…');
+  clearTimeout(preparationTimer); preparationTimer = setTimeout(() => convert(), delay);
 }
 async function upload(file) {
-  if(!file || busy)return;
+  if (!file || busy) return;
   clearError();
-  if(!/\.(pdf|jpe?g|png)$/i.test(file.name))return fail(new Error('Choose a PDF, JPG or PNG.'));
-  if(file.size>25*1024*1024 || !file.size)return fail(new Error('Choose a PDF, JPG or PNG under 25 MB.'));
-  setBusy(true); downloads(false); message('Opening your file…',true);
+  if (!/\.(pdf|jpe?g|png)$/i.test(file.name)) return fail(new Error('Choose a PDF, JPG or PNG.'));
+  if (file.size > 25 * 1024 * 1024 || !file.size) return fail(new Error('Choose a PDF, JPG or PNG under 25 MB.'));
+  setBusy(true); downloads(false); message('Opening your file…');
   try {
-    job=await api('/api/upload',file,{'Content-Type':file.type || 'application/octet-stream','X-Filename':encodeURIComponent(file.name)});
-    result=null; $('comparison').hidden=true; $('empty').hidden=false;
-    $('filename').textContent=job.name; $('document').hidden=false; $('dropzone').hidden=true;
-    $('page').replaceChildren();
-    for(let i=1;i<=job.pages;i++){const option=document.createElement('option');option.value=i;option.textContent=`${i} of ${job.pages}`;$('page').append(option);}
-    $('page').parentElement.hidden=job.pages===1;
-    $('page-note').textContent=job.kind==='image'?'Image fitted to one A4 sheet.':job.pages===1?'One page · one A4 sheet.':'Choose a page to print. Each print uses one sheet.';
-    applyPreset('diagram');
+    job = await api('/api/upload', file, {'Content-Type':file.type || 'application/octet-stream', 'X-Filename':encodeURIComponent(file.name)});
+    result = null;
+    $('filename').textContent = friendlyName(job.name); $('filename').title = job.name;
+    $('document').hidden = false; $('dropzone').hidden = true; $('adjust').hidden = false;
+    $('page').value = '1'; $('page').max = job.pages; $('page-count').textContent = `of ${job.pages}`;
+    // Photos of documents print best with the background cleaned; real photos keep their shading.
+    setLook('diagram'); $('tone').value = '0'; $('clean_background').checked = true; $('sharpen').checked = true; $('coloured_lines').checked = false; toneChanged();
     setBusy(false); await convert();
-  } catch(error) { fail(error); message('Could not open this file.'); setBusy(false); downloads(!!result && !dirty); }
-  finally {$('file').value='';}
+  } catch (error) { fail(error); message(''); setBusy(false); downloads(!!result && !dirty); }
+  finally { $('file').value = ''; }
 }
-function imageLoaded(element, url) {return new Promise((resolve,reject)=>{element.onload=resolve;element.onerror=()=>reject(new Error('The preview could not be loaded. Update it to try again.'));element.src=url;});}
+function imageLoaded(element, url) { return new Promise((resolve, reject) => { element.onload = resolve; element.onerror = () => reject(new Error('The preview could not be loaded. Try again.')); element.src = url; }); }
 async function convert(comparison=null) {
   clearTimeout(preparationTimer);
-  if(!job || busy)return;
-  if(!$('margin').checkValidity()){$('margin').reportValidity();return;}
-  clearError(); setBusy(true); downloads(false); message('Rendering your page and preparing its pixels…',true);
+  if (!job || busy) return;
+  if (!$('margin').checkValidity()) { $('margin').reportValidity(); return; }
+  clearError(); setBusy(true); downloads(false); message('Getting your page ready…');
   try {
-    const data=await api('/api/convert',JSON.stringify({id:job.id,settings:settings(),comparison}),{'Content-Type':'application/json'});
-    await Promise.all([imageLoaded($('original'),data.base+'original.png'),imageLoaded($('prepared'),data.base+'thermal.png')]);
-    result=data; dirty=false; $('empty').hidden=true; $('comparison').hidden=false;
-    $('dimensions').textContent=`${data.width.toLocaleString()} × ${data.height.toLocaleString()} px · ${data.dpi} DPI`;
-    $('paper-info').textContent=`${data.settings.paper==='a4'?'A4':'Letter'} · ${data.orientation}`;
-    $('coverage').textContent=`${data.coverage.toFixed(2)}%`;
-    $('prepared-label').textContent=data.comparison?'Three detail comparisons':data.settings.mode==='dither'?'Detail-preserving dots':'Solid black and white';
-    $('warnings').replaceChildren();
-    for(const warning of data.warnings){const p=document.createElement('p');p.textContent=warning;$('warnings').append(p);}
-    $('warnings').hidden=!data.warnings.length;
-    $('download-note').textContent=`Selected page ${data.settings.page}. PNG shows the exact cached driver input. PDF is the source used to prepare it.`;
-    for(const id of ['fit','actual','double'])$(id).disabled=false;
-    applyZoom(zoom); downloads(true); message(data.black_pixels?'Ready. Check the preview, connect your F11 and press Print.':'Preview ready, but the output contains no black pixels.');
-  } catch(error){dirty=true;fail(error);message('Preview could not be updated.');$('download-note').textContent='Update the preview successfully before downloading.';}
-  finally{setBusy(false);}
+    const data = await api('/api/convert', JSON.stringify({id:job.id, settings:settings(), comparison}), {'Content-Type':'application/json'});
+    await Promise.all([imageLoaded($('original'), data.base + 'original.png'), imageLoaded($('prepared'), data.base + 'thermal.png')]);
+    result = data; dirty = false;
+    applyZoom(actualSize); downloads(true);
+    message(data.black_pixels ? '' : 'This page is blank. Choose another page or make it darker.');
+  } catch (error) { dirty = true; fail(error); message(''); }
+  finally { setBusy(false); }
 }
 function applyZoom(value) {
-  zoom=value;const im=$('prepared');$('output-well').classList.toggle('zoomed',!!value);
-  if(value && result){im.style.width=(result.width*value)+'px';im.style.height=(result.height*value)+'px';}
-  else {im.style.removeProperty('width');im.style.removeProperty('height');}
-  for(const [id,v] of [['fit',0],['actual',1],['double',2]]){$(id).classList.toggle('active',value===v);$(id).setAttribute('aria-pressed',String(value===v));}
+  actualSize = value; $('paper-well').classList.toggle('zoomed', value);
+  $('zoom').setAttribute('aria-pressed', String(value)); $('zoom').setAttribute('aria-label', value ? 'Fit to the screen' : 'Show actual size');
+  $('zoom-icon').setAttribute('d', value ? 'M3 8h5V3M21 8h-5V3M16 21v-5h5M3 16h5v5' : 'M8 3H3v5M16 3h5v5M21 16v5h-5M8 21H3v-5');
 }
 async function reset() {
   clearTimeout(preparationTimer);
-  if(busy)return; clearError(); setBusy(true);
-  try {await api('/api/reset','');job=null;result=null;dirty=false;downloads(false);$('document').hidden=true;$('dropzone').hidden=false;$('comparison').hidden=true;$('empty').hidden=false;$('original').removeAttribute('src');$('prepared').removeAttribute('src');for(const id of ['fit','actual','double'])$(id).disabled=true;message('Choose a PDF, JPG or PNG to get started.');$('download-note').textContent='Downloads become available after conversion.';}catch(error){fail(error);}finally{setBusy(false);}
+  if (busy) return; clearError(); setBusy(true);
+  try {
+    await api('/api/reset', ''); job = null; result = null; dirty = false; downloads(false);
+    $('document').hidden = true; $('adjust').hidden = true; $('dropzone').hidden = false;
+    $('original').removeAttribute('src'); $('prepared').removeAttribute('src'); message('');
+  } catch (error) { fail(error); } finally { setBusy(false); }
 }
-$('file').addEventListener('change',event=>upload(event.target.files[0]));
-$('clear').addEventListener('click',reset);$('convert').addEventListener('click',()=>convert());
-$('page').addEventListener('change',()=>{markDirty();convert();});
-for(const id of fields)$(id).addEventListener('input',markDirty);
-function applyPreset(type) {
- $('preset').value=type;$('mode').value=['text','wiring'].includes(type)?'threshold':'dither';$('threshold').value=170;$('brightness').value=type==='detail-light'?1.1:1;$('contrast').value=1;$('coloured_lines').checked=type==='wiring';$('sharpen').checked=true;
- $('preset-hint').textContent={diagram:'Preserve component detail with small black dots.','detail-light':'Brightness 1.10 lifts dark shading. Compare the smallest labels with the standard detailed-image preset.',text:'Crisp lettering and lines. Inspect pale content carefully.',photo:'Preserve shading with dots. Turn sharpening off if edges look rough.',wiring:'Preserve bright wires with solid lines. Avoid this for shaded components.'}[type];updateLabels();
+$('file').addEventListener('change', event => upload(event.target.files[0]));
+$('clear').addEventListener('click', reset);
+// Pages: arrows either side of the number.
+function goToPage(page) { if (!job) return; $('page').value = String(Math.max(1, Math.min(job.pages, page))); documentControls(); markDirty(0); }
+$('page-prev').addEventListener('click', () => goToPage(Number($('page').value) - 1));
+$('page-next').addEventListener('click', () => goToPage(Number($('page').value) + 1));
+$('page').addEventListener('change', () => goToPage(Number($('page').value) || 1));
+// Adjust
+document.querySelectorAll('input[name=look]').forEach(el => el.addEventListener('change', () => { const look = lookValue(); $('clean_background').checked = look !== 'photo'; $('sharpen').checked = true; toneChanged(); markDirty(0); }));
+$('tone').addEventListener('input', toneChanged);
+$('tone').addEventListener('change', () => markDirty(0));
+for (const id of ['orientation','rotation','crop','sharpen','coloured_lines','clean_background','margin']) $(id).addEventListener('change', () => markDirty(0));
+$('make-comparison').addEventListener('click', () => { if (!$('detail-x').reportValidity() || !$('detail-y').reportValidity()) return; convert({x:Number($('detail-x').value), y:Number($('detail-y').value)}); });
+$('normal-page').addEventListener('click', () => convert());
+// Preview
+$('view').addEventListener('change', documentControls);
+$('zoom').addEventListener('click', () => applyZoom(!actualSize));
+// Drop a file anywhere on the document card or the start area.
+for (const target of [$('dropzone')]) {
+  for (const event of ['dragenter','dragover']) target.addEventListener(event, e => { e.preventDefault(); if (!busy) target.classList.add('dragging'); });
+  for (const event of ['dragleave','drop']) target.addEventListener(event, e => { e.preventDefault(); target.classList.remove('dragging'); });
+  target.addEventListener('drop', e => upload(e.dataTransfer.files[0]));
 }
-$('preset').addEventListener('change',()=>{applyPreset($('preset').value);markDirty();});
-for(const [id,v] of [['fit',0],['actual',1],['double',2]])$(id).addEventListener('click',()=>applyZoom(v));
-for(const event of ['dragenter','dragover'])$('dropzone').addEventListener(event,e=>{e.preventDefault();if(!busy)$('dropzone').classList.add('dragging');});
-for(const event of ['dragleave','drop'])$('dropzone').addEventListener(event,e=>{e.preventDefault();$('dropzone').classList.remove('dragging');});
-$('dropzone').addEventListener('drop',e=>upload(e.dataTransfer.files[0]));
 // Prevent an accidental drop outside the target from navigating away from the app.
-document.addEventListener('dragover',e=>e.preventDefault());document.addEventListener('drop',e=>e.preventDefault());
-downloads(false);updateLabels();
+document.addEventListener('dragover', e => e.preventDefault()); document.addEventListener('drop', e => e.preventDefault());
 
-$('make-comparison').addEventListener('click',()=>{
-  if(!$('detail-x').reportValidity() || !$('detail-y').reportValidity())return;
-  convert({x:Number($('detail-x').value),y:Number($('detail-y').value)});
-});
-$('normal-page').addEventListener('click',()=>convert());
+// Side panels (printer, paper, help): one way to open and close them. Escape closes.
+const PANELS = {'printer-panel':'printer-open', 'paper-panel':'paper-open', 'help-panel':'help-open'};
+let panelOpener = null;
+function openPanel(id) { for (const other of Object.keys(PANELS)) if (other !== id && $(other).open) closePanel(other); closeSave(); panelOpener = $(PANELS[id]); if (id === 'paper-panel') $('paper-status').textContent = ''; if (!$(id).open) $(id).showModal(); $(PANELS[id]).setAttribute('aria-expanded', 'true'); }
+function panelClosed(id) { if ($(PANELS[id]).getAttribute('aria-expanded') !== 'true') return; $(PANELS[id]).setAttribute('aria-expanded', 'false'); (panelOpener || $(PANELS[id])).focus({preventScroll:true}); panelOpener = null; }
+function closePanel(id) { if (!$(id).open) return false; $(id).close(); panelClosed(id); return true; }
+for (const [id, opener] of Object.entries(PANELS)) {
+  $(opener).addEventListener('click', () => openPanel(id));
+  $(id.split('-')[0] + '-close').addEventListener('click', () => closePanel(id));
+  $(id).addEventListener('close', () => panelClosed(id));
+  $(id).addEventListener('cancel', event => { event.preventDefault(); closePanel(id); });
+  $(id).addEventListener('click', event => { const r = $(id).getBoundingClientRect(); if (event.target === $(id) && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)) closePanel(id); });
+}
+// Saving a copy
+function closeSave() { if (!$('downloads').open) return false; $('downloads').close(); $('save-open').setAttribute('aria-expanded', 'false'); $('save-open').focus({preventScroll:true}); return true; }
+$('save-open').addEventListener('click', () => { $('downloads').showModal(); $('save-open').setAttribute('aria-expanded', 'true'); });
+$('save-close').addEventListener('click', closeSave);
+$('downloads').addEventListener('cancel', event => { event.preventDefault(); closeSave(); });
+$('downloads').addEventListener('click', event => { const r = $('downloads').getBoundingClientRect(); if (event.target === $('downloads') && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)) closeSave(); });
+for (const id of ['download-png','download-pdf']) $(id).addEventListener('click', event => { if ($(id).classList.contains('disabled')) event.preventDefault(); else setTimeout(closeSave, 0); });
+document.querySelectorAll('input[name=media]').forEach(el => el.addEventListener('change', documentControls));
+downloads(false); toneChanged(); documentControls();
