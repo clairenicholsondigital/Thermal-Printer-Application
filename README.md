@@ -1,4 +1,4 @@
-# Thermal Prep 1.4.2
+# Thermal Prep 1.4.3
 
 A local PDF/image preparation and experimental Rongta F11 Bluetooth printing app for a Raspberry Pi 5 running **Raspberry Pi OS 64-bit with a desktop**. Upload a PDF, JPG or PNG, inspect the automatically prepared preview, connect the F11, then print one page. PNG and PDF downloads remain available.
 
@@ -187,6 +187,17 @@ Sources accompanying the supplied research: [Rongta F11 support](https://rongtag
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Standard size and the size check sheet (1.4.3)
+
+Actual size should be right straight away on any F11, and fine-tuning should take one measurement:
+
+- **Standard F11 setting** applies until a printer is measured: across 95.3% (the driver fits the 1,678-dot A4 width into the head's 1,599 dots) and along 88% (measured on our F11 in December 2026).
+- **Help → Correct the print size → Print the size check sheet** opens an exact A4 page at Actual size with a 170 mm line across and a 180 mm line along the paper, marked every centimetre. Measure the two lines and enter them; long lines make a 0.5 mm ruler error worth only about 0.3%.
+- The correction is kept **on the Pi** (`~/.config/thermal-prep/size-correction.json`, beside the printer settings), so it survives updates and browser changes. A correction saved in the browser by 1.4.2 moves there automatically. **Back to standard** removes it.
+- The line beside Print says which is in use: "(standard F11 setting)" or "(corrected for this printer)".
+
+If the F11 feeds a slightly different amount each time, no correction can remove that variation; the size check sheet shows how consistent it is.
 
 ## Size correction and Top placement (1.4.2)
 

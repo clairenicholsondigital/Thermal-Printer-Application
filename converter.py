@@ -382,3 +382,44 @@ def export_result(original, settings, directory, comparison=None):
     preview.save(directory / "original.png")
     (directory / "settings.json").write_text(json.dumps(metadata, indent=2) + "\n")
     return metadata
+
+
+# ── Size check sheet and the printer's size correction ─────────────────────────────────────────
+# Starting point for any Rongta F11: across, the driver fits the 1,678-dot A4 width into the head's
+# 1,599 dots; along the paper, the feed measured on our F11 (100 x 50 mm board, Dec 2026). A correction
+# measured on the size check sheet replaces this.
+STANDARD_CORRECTION = {"across": round(1599 / 1678, 4), "along": 0.88}
+SIZE_CHECK = {"across": 170, "along": 180}   # mm between the end marks of the two lines
+
+
+def size_check_pdf(path):
+    """An A4 page with a 170 mm line across and a 180 mm line along the paper, marked every centimetre."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    c = canvas.Canvas(str(path), pagesize=A4)
+    c.setTitle("Thermal Prep size check")
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(20 * mm, 263 * mm, "THERMAL PREP SIZE CHECK - measure with a ruler")
+    c.setFont("Helvetica", 8)
+    c.drawString(20 * mm, 258.5 * mm, "Across: from the 0 mark to the 17 mark should be 170 mm.   Along: from 0 to 18 should be 180 mm.")
+    c.setLineWidth(0.4 * mm)
+    c.setLineCap(0)
+    y = 250 * mm   # the line across the paper
+    c.line(20 * mm, y, 190 * mm, y)
+    for n in range(18):
+        x = (20 + 10 * n) * mm
+        c.line(x, y, x, y - (4 if n % 5 else 6) * mm)
+        c.drawCentredString(x, y - 9 * mm, str(n))
+    x = 25 * mm    # the line along the paper, 0 at the top (the end that prints first)
+    top, bottom = 230 * mm, 50 * mm
+    c.line(x, top, x, bottom)
+    for n in range(19):
+        yy = top - 10 * n * mm
+        c.line(x, yy, x + (4 if n % 5 else 6) * mm, yy)
+        c.drawString(x + 8 * mm, yy - 1 * mm, str(n))
+    c.setFont("Helvetica", 8)
+    c.drawString(45 * mm, 140 * mm, "Print this at Actual size. Then open Help > Correct the print size")
+    c.drawString(45 * mm, 135 * mm, "and enter the two measurements in millimetres.")
+    c.showPage()
+    c.save()
+
