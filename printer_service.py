@@ -224,6 +224,9 @@ class PrinterService:
                     snapshot = test_page()
                 self._print(snapshot,config,kind)
                 message = "Data sent. Check the paper and record the result below; the printer has not confirmed a successful print."
+                if self.report.get("transfer",{}).get("delivery") == "incomplete":
+                    message += (" Some data was still queued for the printer when the connection closed, so the end "
+                                "of the page or the paper feed may be missing. Use the printer's feed button to release the sheet.")
             self.finish(message,"sent" if kind in ("print","test") else "done")
         except Cancelled as exc:
             self.finish(str(exc),"cancelled")
@@ -307,7 +310,11 @@ class PrinterService:
             with self.lock:
                 self.set_paper_check("uncertain")
                 self.last_print = {"task_id":self.task["id"],"kind":kind,"outcome":"unconfirmed"}
-            transfer = self.link.send(data,self.cancel_event,progress,config["chunk_size"],config["pause_ms"])
+            def waiting():
+                self.update("All data sent. Waiting for the printer to finish the page and feed it out. "
+                            "Do not switch it off.")
+            transfer = self.link.send(data,self.cancel_event,progress,config["chunk_size"],config["pause_ms"],
+                                      waiting=waiting)
         finally:
             self.link.disconnect()
         with self.lock:

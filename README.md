@@ -1,4 +1,4 @@
-# Thermal Prep 1.3.2
+# Thermal Prep 1.3.3
 
 A local PDF/image preparation and experimental Rongta F11 Bluetooth printing app for a Raspberry Pi 5 running **Raspberry Pi OS 64-bit with a desktop**. Upload a PDF, JPG or PNG, inspect the automatically prepared preview, connect the F11, then print one page. PNG and PDF downloads remain available.
 
@@ -99,6 +99,8 @@ The app fits and enlarges artwork for readable reference. It is not a physically
 ## Print controls and cancellation
 
 Driver options are checked against the F11 PPD. The quality baseline uses density 8, single-sheet media 101 and print mode 5. Density 1/8/15 and single-sheet/folded media 101/103 are selectable and saved when connecting, printing or pressing Save printer. Driver speed remains 16. Delivery stays at channel 1 and 256-byte writes separated by 50 ms pauses; this pacing is not a printhead-speed control.
+
+After the last byte, the app keeps the Bluetooth connection open until the Pi reports that all queued data has been sent over the radio, then waits a further 10 seconds while the F11 finishes the page. Closing earlier could drop the end-of-page and paper-feed commands and leave the sheet in the printer. Every job also ends with a 60 mm forward feed instead of the driver's 19 mm, whatever the paper setting, so any A4 sheet clears the rollers. Diagnostics record `delivery` and `eject`. Both behaviours still need confirming on the Pi and F11.
 
 Only one printer operation runs at once. Every action has an identifier to prevent the same request being sent twice. The app never automatically retries an interrupted print. If a browser request fails after a click, check the status and paper before clicking again.
 

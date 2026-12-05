@@ -86,8 +86,11 @@ class SafetyTests(unittest.TestCase):
         with patch('bluetooth_link.time.monotonic',side_effect=lambda:clock[0]),patch('bluetooth_link.select.select',side_effect=lambda r,w,e,t:([],w,[])):
             result=link.send(data,Event(),lambda *_:None)
         self.assertEqual(result['sent'],len(data))
-        self.assertGreater(clock[0],300)
-        self.assertLess(clock[0],320)
+        # ~300 s of paced sending, then the post-send wait for the printer to finish.
+        wait=RFCOMMLink.UNKNOWN_QUEUE_WAIT+RFCOMMLink.FINISH_WAIT
+        self.assertGreater(clock[0],300+wait-2)
+        self.assertLess(clock[0],320+wait)
+        self.assertEqual(result['delivery'],'unknown')
 
     def test_stalled_transfer_stops_without_retry(self):
         clock=[0.0];link=RFCOMMLink();link.sock=Mock()

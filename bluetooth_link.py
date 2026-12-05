@@ -1,8 +1,11 @@
 """BlueZ pairing and a byte-preserving RFCOMM connection, without a TTY."""
 import concurrent.futures
+import fcntl
 import re
 import select
 import socket
+import struct
+import termios
 import threading
 import time
 import uuid
@@ -20,6 +23,22 @@ def address(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}", value):
         raise PrinterError("Choose a printer or enter its Bluetooth address, for example E2:BF:FB:66:30:50.")
     return value.upper()
+
+
+def unsent_bytes(sock):
+    """Bytes the kernel still holds for an RFCOMM socket, or None when it cannot say.
+
+    For Bluetooth sockets TIOCOUTQ reports the *free* send-buffer space, so the
+    bytes not yet handed to the radio are the buffer size minus that figure.
+    """
+    if getattr(socket, "AF_BLUETOOTH", None) is None or getattr(sock, "family", None) != socket.AF_BLUETOOTH:
+        return None
+    try:
+        free = struct.unpack("i", fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, b"\0\0\0\0"))[0]
+        size = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+    except (OSError, ValueError):
+        return None
+    return max(0, size - free)
 
 
 def channel_number(value):
@@ -297,6 +316,14 @@ class BlueZ:
 
 
 class RFCOMMLink:
+    # After the last byte is accepted, the page tail, the end-of-image command and
+    # the final paper feed may still be queued on the Pi. Closing too early drops
+    # them and leaves the sheet in the printer, whatever the paper type.
+    DELIVERY_LIMIT = 180     # seconds to wait while the queue keeps shrinking
+    DELIVERY_STALL = 45      # give up if the queue does not move for this long
+    UNKNOWN_QUEUE_WAIT = 30  # when the kernel cannot report the queue
+    FINISH_WAIT = 10         # printer prints its own buffer and feeds the sheet out
+
     def __init__(self):
         self.lock = threading.RLock()
         self.sock = None
@@ -358,7 +385,7 @@ class RFCOMMLink:
             return {"connected": self.sock is not None, "address": self.mac, "channel": self.channel,
                     "received_bytes": self.received_count, "last_error": self.last_error}
 
-    def send(self, data, cancel, progress, chunk_size=256, pause_ms=50):
+    def send(self, data, cancel, progress, chunk_size=256, pause_ms=50, waiting=None):
         with self.lock:
             sock = self.sock
         if sock is None:
@@ -396,10 +423,10 @@ class RFCOMMLink:
                     chunk_end = min(offset + chunk_size, len(data))
                     if cancel.wait(pause_ms / 1000):
                         raise Cancelled("Transfer cancelled. Buffered data may still print.")
-            # Receive diagnostics for two seconds; their meaning is not guessed.
-            if cancel.wait(2):
-                raise Cancelled("Transfer stopped after sending. The printer may still finish its buffered page.")
-            return {"sent": offset, "total": len(data), "received_bytes": self.state()["received_bytes"]}
+            if waiting:
+                waiting()
+            delivery = self._wait_for_delivery(sock, cancel)
+            return {"sent": offset, "total": len(data), "received_bytes": self.state()["received_bytes"], **delivery}
         except (OSError, ValueError) as exc:
             self.disconnect()
             if cancel.is_set():
@@ -407,6 +434,35 @@ class RFCOMMLink:
             if isinstance(exc, PrinterError):
                 raise
             raise PrinterError(f"Transfer stopped after {offset} bytes: {exc}. No automatic retry.") from exc
+
+    def _wait_for_delivery(self, sock, cancel):
+        """Keep the connection open until queued bytes reach the printer and it can finish the sheet."""
+        stopped = "Transfer stopped after sending. The printer may still finish its buffered page."
+        started = time.monotonic()
+        left = unsent_bytes(sock)
+        if left is None:
+            if cancel.wait(self.UNKNOWN_QUEUE_WAIT + self.FINISH_WAIT):
+                raise Cancelled(stopped)
+            return {"delivery": "unknown", "delivery_seconds": round(time.monotonic() - started, 1)}
+        status, last, changed = "delivered", left, started
+        while left:
+            now = time.monotonic()
+            if left != last:
+                last, changed = left, now
+            if now - changed > self.DELIVERY_STALL or now - started > self.DELIVERY_LIMIT:
+                status = "incomplete"
+                break
+            with self.lock:
+                if self.sock is not sock:
+                    raise PrinterError("The printer disconnected before all page data reached it, so the "
+                                       "end of the page and the paper feed may be missing. It will not be retried automatically.")
+            if cancel.wait(.25):
+                raise Cancelled(stopped)
+            left = unsent_bytes(sock) or 0
+        if cancel.wait(self.FINISH_WAIT):
+            raise Cancelled(stopped)
+        return {"delivery": status, "delivery_seconds": round(time.monotonic() - started, 1),
+                "undelivered_bytes": left}
 
     def disconnect(self):
         with self.lock:

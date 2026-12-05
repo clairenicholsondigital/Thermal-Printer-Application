@@ -6,8 +6,10 @@ from pathlib import Path
 import re
 import signal
 import shutil
+import struct
 import subprocess
 import time
+import zlib
 
 from PIL import Image, ImageDraw
 from bluetooth_link import Cancelled, PrinterError
@@ -16,6 +18,58 @@ ROOT = Path(__file__).resolve().parent
 MAX_JOB = 16 * 1024 * 1024
 DRIVER_URL = "https://file.globalso.com/file_manage/4365/20260717/a4-portable-printer-driver-linux.zip"
 DRIVER_SHA256 = "abb7cf47f218754ac509c83962ad453328cd52d6f950c00fdcab2148347c96ab"
+# The vendor driver ends every job with a 19 mm forward feed. That can leave an A4
+# sheet in the rollers, depending on paper and how far it was pulled in. Feeding
+# further is harmless for a loose sheet, so use one generous length for all paper.
+EJECT_FEED_MM = 60
+PACKET_PREFIX = bytes.fromhex("a31e1c00")
+CRC_SEED = 0x76953521
+FEED_COMMAND = 8
+
+
+def packet(command, payload, acknowledge=True):
+    """Build one F11 RT packet (format matches the vendor vectors in the tests)."""
+    body = bytes([0x11 if acknowledge else 0x10, 5, command]) + struct.pack("<H", len(payload)) + payload
+    return PACKET_PREFIX + struct.pack("<H", len(body)) + body + struct.pack("<I", zlib.crc32(body, CRC_SEED))
+
+
+def packets(stream):
+    """Split a driver job into (start, end, command, payload); raise ValueError if malformed."""
+    found, offset = [], 0
+    while offset < len(stream):
+        if stream[offset:offset + 4] != PACKET_PREFIX or offset + 11 > len(stream):
+            raise ValueError("unexpected packet header")
+        outer, = struct.unpack_from("<H", stream, offset + 4)
+        size, = struct.unpack_from("<H", stream, offset + 9)
+        end = offset + 11 + size
+        if outer != size + 5 or end + 4 > len(stream):
+            raise ValueError("unexpected packet length")
+        if struct.unpack_from("<I", stream, end)[0] != zlib.crc32(stream[offset + 6:end], CRC_SEED):
+            raise ValueError("packet checksum mismatch")
+        found.append((offset, end + 4, stream[offset + 8], stream[offset + 11:end]))
+        offset = end + 4
+    return found
+
+
+def ensure_eject_feed(data, millimetres=EJECT_FEED_MM):
+    """Make the job finish with a forward feed of at least `millimetres`.
+
+    Lengthens the driver's own final feed, or appends one if the job has none.
+    A job that cannot be parsed is left exactly as the driver produced it.
+    """
+    try:
+        found = packets(data)
+    except ValueError as exc:
+        return data, {"eject_feed": "unchanged", "reason": str(exc)}
+    start, _, command, payload = found[-1]
+    if command == FEED_COMMAND and len(payload) == 3 and payload[0] == 1:
+        driver_mm, = struct.unpack_from("<H", payload, 1)
+        if driver_mm >= millimetres:
+            return data, {"eject_feed": "driver", "feed_mm": driver_mm}
+        feed = packet(FEED_COMMAND, bytes([1]) + struct.pack("<H", millimetres))
+        return data[:start] + feed, {"eject_feed": "lengthened", "driver_feed_mm": driver_mm, "feed_mm": millimetres}
+    feed = packet(FEED_COMMAND, bytes([1]) + struct.pack("<H", millimetres))
+    return data + feed, {"eject_feed": "appended", "feed_mm": millimetres}
 
 
 def ppd_information(path):
@@ -157,7 +211,8 @@ def prepare_job(png_bytes, metadata, config, directory, cancel, update):
     data = binary.read_bytes()
     if not 20 <= len(data) <= MAX_JOB or not data.startswith(bytes.fromhex("a31e1c")):
         raise PrinterError("The driver output does not match the F11 packet header observed in our earlier tests. No data was sent.")
-    diagnostics = {"driver":driver,"options":options,"bytes":len(data),
+    data, eject = ensure_eject_feed(data)
+    diagnostics = {"driver":driver,"options":options,"bytes":len(data),"eject":eject,
                    "preview_sha256":hashlib.sha256(png_bytes).hexdigest(),
                    "job_sha256":hashlib.sha256(data).hexdigest(),"header_hex":data[:64].hex(),
                    "landscape_rotated_for_feed":metadata.get("orientation")=="landscape"}

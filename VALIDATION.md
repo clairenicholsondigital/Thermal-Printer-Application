@@ -1,3 +1,9 @@
+# Version 1.3.3 paper eject after printing
+
+Fixes sheets staying in the printer after a successful print. The app used to close Bluetooth 2 seconds after the last byte was accepted by the Pi, while the page tail, the end-of-image command and the driver's final paper feed could still be queued for the printer. It now waits until the Pi reports the queue sent (up to 180 s, or 45 s without progress; a fixed 40 s when the kernel cannot report), then 10 s more for the printer to finish. The driver's 19 mm final feed is lengthened to 60 mm for every paper setting, or appended if missing; jobs that cannot be parsed are sent unchanged.
+
+69 automated tests passed. New tests check the feed packet against recorded vendor packet vectors, lengthening and appending the final feed, leaving malformed jobs unchanged, waiting for a shrinking queue, reporting a stalled queue, failing on disconnect with data still queued, and the fallback wait. Feed units (taken as millimetres) and the kernel queue report were not measured on the Pi/F11; confirm with a real sheet.
+
 # Version 1.3.2 first-Pi-trial readiness
 
 62 automated tests passed. New tests prove that the readiness check sends no print data, closes its Bluetooth connection, caches the prepared bytes, and uses those identical bytes for an unchanged subsequent print. Driver/connection failures and cancellation leave no ready job; changed pages or settings cannot reuse an old checked packet. The existing paper recovery requirement blocks checks from opening another connection prematurely.

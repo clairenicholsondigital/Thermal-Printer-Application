@@ -52,6 +52,10 @@ class PartialSocket:
 
 
 class TransportTests(unittest.TestCase):
+    def setUp(self):
+        waits=patch.multiple(RFCOMMLink,UNKNOWN_QUEUE_WAIT=0,FINISH_WAIT=0)
+        waits.start();self.addCleanup(waits.stop)
+
     def test_every_byte_survives_partial_socket_writes(self):
         left,right=socket.socketpair();left.setblocking(False)
         link=RFCOMMLink();link.sock=PartialSocket(left)
@@ -89,7 +93,7 @@ class FakeLink:
     def __init__(self):self.connected=True;self.sent=[];self.entered=threading.Event();self.release=threading.Event();self.connections=[];self.send_settings=[]
     def state(self):return {'connected':self.connected,'address':DEFAULTS['address'],'channel':1}
     def connect(self,mac,channel):self.connected=True;self.connections.append((mac,channel))
-    def send(self,data,cancel,progress,*args):
+    def send(self,data,cancel,progress,*args,**kwargs):
         self.send_settings.append(args)
         self.entered.set();self.release.wait(2)
         if cancel.is_set():raise Cancelled('Cancelled')
@@ -315,3 +319,64 @@ class PrinterHTTPTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class EjectFeedTests(unittest.TestCase):
+    def test_packets_match_vendor_vectors(self):
+        from printer_driver import packet
+        self.assertEqual(packet(11,b'').hex(),'a31e1c00050011050b0000b0fcc019')
+        self.assertEqual(packet(4,bytes([3,8,8])).hex(),'a31e1c00080011050403000308087c3fc06b')
+        self.assertEqual(packet(12,b'').hex(),'a31e1c00050011050c000035ea8f1c')
+
+    def test_driver_feed_is_lengthened_for_any_paper(self):
+        from printer_driver import EJECT_FEED_MM, ensure_eject_feed, packet, packets
+        for media in (0,2):
+            job=packet(17,bytes([media]))+packet(12,b'')+packet(8,bytes([1,19,0]))
+            out,info=ensure_eject_feed(job)
+            self.assertEqual(info,{'eject_feed':'lengthened','driver_feed_mm':19,'feed_mm':EJECT_FEED_MM})
+            parsed=packets(out)
+            self.assertEqual([p[2] for p in parsed],[17,12,8])
+            self.assertEqual(parsed[-1][3],bytes([1,EJECT_FEED_MM,0]))
+            tail=len(packet(8,bytes([1,19,0])))
+            self.assertEqual(out[:-tail],job[:-tail])
+
+    def test_missing_feed_is_appended_and_odd_jobs_are_untouched(self):
+        from printer_driver import ensure_eject_feed, packet, packets
+        out,info=ensure_eject_feed(packet(12,b''))
+        self.assertEqual(info['eject_feed'],'appended');self.assertEqual([p[2] for p in packets(out)],[12,8])
+        long_feed=packet(12,b'')+packet(8,bytes([1,200,0]))
+        self.assertEqual(ensure_eject_feed(long_feed)[0],long_feed)
+        broken=packet(12,b'')[:-1]+b'\x00'
+        out,info=ensure_eject_feed(broken)
+        self.assertEqual(out,broken);self.assertEqual(info['eject_feed'],'unchanged')
+
+
+class DeliveryTests(unittest.TestCase):
+    def link(self):
+        link=RFCOMMLink();link.sock=object();link.FINISH_WAIT=0;return link
+
+    def test_waits_until_queue_reaches_printer(self):
+        link=self.link();queue=iter([900,400,400,0])
+        with patch('bluetooth_link.unsent_bytes',side_effect=lambda s:next(queue)):
+            result=link._wait_for_delivery(link.sock,threading.Event())
+        self.assertEqual(result['delivery'],'delivered');self.assertEqual(result['undelivered_bytes'],0)
+
+    def test_stalled_queue_is_reported_not_hidden(self):
+        clock=[0.0];link=self.link()
+        class Event:
+            def wait(self,seconds):clock[0]+=seconds;return False
+        with patch('bluetooth_link.unsent_bytes',return_value=300),patch('bluetooth_link.time.monotonic',side_effect=lambda:clock[0]):
+            result=link._wait_for_delivery(link.sock,Event())
+        self.assertEqual(result['delivery'],'incomplete');self.assertEqual(result['undelivered_bytes'],300)
+        self.assertLess(clock[0],RFCOMMLink.DELIVERY_STALL+2)
+
+    def test_disconnect_while_queued_is_an_error(self):
+        link=self.link();sock=link.sock;link.sock=None
+        with patch('bluetooth_link.unsent_bytes',return_value=300):
+            with self.assertRaisesRegex(PrinterError,'paper feed may be missing'):
+                link._wait_for_delivery(sock,threading.Event())
+
+    def test_unknown_queue_falls_back_to_a_fixed_wait(self):
+        link=self.link();link.UNKNOWN_QUEUE_WAIT=0
+        with patch('bluetooth_link.unsent_bytes',return_value=None):
+            self.assertEqual(link._wait_for_delivery(link.sock,threading.Event())['delivery'],'unknown')
