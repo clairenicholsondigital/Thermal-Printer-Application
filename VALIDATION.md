@@ -1,3 +1,59 @@
+# A4 PDF Actual size — 1.5.0
+
+The A4 PDF path renders the full MediaBox at 203 DPI, retains pixel coordinates and
+passes one explicit CUPS raster to the official F11 filter. No crop-to-ink, margin,
+recentring, empirical per-axis correction, CUPS image fitting or PDF re-render is
+performed on this path. Tone/monochrome choices remain available.
+
+The filter first byte-aligns the input width. With the controlled 1,680 × 2,374
+raster, its F11 transform fits to 1,601 × 2,262 and starts the image at row 68.
+The adapter inverts that transform once, preserving the nominal page origin.
+Unsupported ink positions are rejected, not clipped or scaled. The binary and
+PPD hashes are checked before using this profile. The checked print area is a
+property of this driver route, not a manufacturer claim about the physical head.
+
+An additional repeatability fault was observed: identical raw filter inputs
+sometimes produced darkness payload `03 08 08` and sometimes `03 08 0f`.
+Inspection of the binary's darkness parser found a copied string buffer without
+a terminating NUL. The actual-size adapter checks packet CRCs, media, speed and
+the requested density, and sets only the final darkness parameter to its
+requested value 8, recalculating that packet's CRC. Image packets are retained.
+This establishes repeatable commands; it does not prove why a physical sheet
+previously varied. Diagnostics retain both raw vendor output and exact final job.
+
+`scripts/verify-f11-actual.py` runs real PDF preparation and both official binaries
+(Pi aarch64 via QEMU) and independently decodes their RT/Huffman image rows.
+Twelve jobs cover a 100 × 50 mm rectangle, repeat preparation, changed position,
+landscape, density 1/8/15 and loose/folded media. Positions and dimensions match
+the approved native raster within two dots; repeat hashes match, as do matching
+cases across both architectures. Examples are 99.9734 × 49.9241 mm and
+100.0985 × 50.0493 mm in the decoded dots, depending on position rounding.
+These are software measurements, not ruler measurements.
+
+The vendor's empty first packet and short first blank raster row are not claimed
+as fully decoded. The verifier measures subsequent complete rows at their
+original coordinates. The unverified row is outside the permitted ink region.
+No Bluetooth transmission, printer acknowledgements or mechanical feed were
+tested by this integration script.
+
+Run with the extracted official driver directory and installed runtime libraries:
+
+```bash
+python3 scripts/verify-f11-actual.py --vendor-dir /path/to/Rongta_Portable_Printer_Linux_Driver --output /tmp/f11-actual-check
+```
+
+Optional `--qemu /path/to/qemu-aarch64-static --sysroot /path/to/arm-runtime`
+also runs the Pi filter. This does not print. For a hardware trial, use one A4
+PDF with known dimensions and original positions, print two copies explicitly,
+and retain diagnostics plus both width/height measurements. Matching job hashes
+with changing physical height require investigation of delivery/firmware/feed.
+
+The release keeps the existing strict updater manifest and dependency/protocol
+versions: the adapter is inside `printer_driver.py`, so 1.4.3 can install it using
+the existing updater without an extra module or system dependency.
+
+The sections below record earlier checks and remain historical.
+
 # Version 1.3.3 paper eject after printing
 
 Fixes sheets staying in the printer after a successful print. The app used to close Bluetooth 2 seconds after the last byte was accepted by the Pi, while the page tail, the end-of-image command and the driver's final paper feed could still be queued for the printer. It now waits until the Pi reports the queue sent (up to 180 s, or 45 s without progress; a fixed 40 s when the kernel cannot report), then 10 s more for the printer to finish. The driver's 19 mm final feed is lengthened to 60 mm for every paper setting, or appended if missing; jobs that cannot be parsed are sent unchanged.

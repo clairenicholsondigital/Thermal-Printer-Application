@@ -1,6 +1,7 @@
 """Use the official Rongta filter, with explicit A4 and F11 media settings."""
 import hashlib
 import io
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,85 @@ EJECT_FEED_MM = 60
 PACKET_PREFIX = bytes.fromhex("a31e1c00")
 CRC_SEED = 0x76953521
 FEED_COMMAND = 8
+
+
+class F11Actual:
+    """One inverse of the pinned F11 driver's geometry, independent of ruler corrections.
+
+    The vendor byte-aligns input, fits width to width-79 (max 1664), scales height,
+    then adds a 24-row lead plus centred blank rows. Retain the PDF's coordinates.
+    Kept in this existing module so older strict-manifest Pi updaters can install it.
+    """
+    DPI = 203
+    PAGE_SIZE = (math.ceil(210*203/25.4),math.ceil(297*203/25.4))
+    RASTER_SIZE = (1680,2374)
+    ZOOM_SIZE = (1601,2262)
+    TOP = 68
+    PRINTABLE_BOX = (0,68,1601,2330)
+    CONTRACT = 'f11-a4-pdf-actual-v1'
+    FILTER_SHA256 = {
+        'b1478ad5f96d0830eccf26cf99cedf5be532ade7ea933a870483cc2e83615c6b',  # x86_64
+        'df33688859989ee59278b08fa900ac2f1c2cd6a0f21b3078f921790b480d0393',  # Pi aarch64
+    }
+    PPD_SHA256 = '95ad090043b5c54c317fc56eca43f5a3acfddcaaa049bf663a41032844ce2f2f'
+
+    @staticmethod
+    def ink_box(image):
+        return image.convert('L').point(lambda p:255 if p<245 else 0).getbbox()
+
+    @classmethod
+    def check_printable(cls,image):
+        box = cls.ink_box(image)
+        if box and any((box[0]<cls.PRINTABLE_BOX[0],box[1]<cls.PRINTABLE_BOX[1],
+                        box[2]>cls.PRINTABLE_BOX[2],box[3]>cls.PRINTABLE_BOX[3])):
+            raise PrinterError('Some content is outside the F11 print area at actual size. '
+                               'Move it further inside the A4 page in the original PDF. '
+                               'The page has not been shrunk or printed.')
+
+    @classmethod
+    def driver_raster(cls,image):
+        if image.size != cls.PAGE_SIZE:
+            raise PrinterError('The actual-size A4 preview has unexpected dimensions. Open the PDF again.')
+        cls.check_printable(image)
+        sx,sy = cls.ZOOM_SIZE[0]/cls.RASTER_SIZE[0],cls.ZOOM_SIZE[1]/cls.RASTER_SIZE[1]
+        return image.convert('L').transform(cls.RASTER_SIZE,Image.Transform.AFFINE,
+            (sx,0,0,0,sy,cls.TOP),resample=Image.Resampling.BICUBIC,fillcolor=255)
+
+    @classmethod
+    def write_raster(cls,image,path,cancel):
+        """One uncompressed CUPS v1 page, without DPI inference, fitting or tiling.
+
+        Stable wire format from OpenPrinting cups/raster.h: four 64-byte strings,
+        41 big-endian integers, then 8-bit DeviceGray rows. Both vendor ABIs read it.
+        """
+        if image.mode!='L' or image.size!=cls.RASTER_SIZE:
+            raise PrinterError('Unexpected F11 raster dimensions.')
+        values = [0]*41
+        values[5:7] = [cls.DPI,cls.DPI]      # HWResolution
+        values[7:11] = [0,0,595,842]         # ImagingBoundingBox, points
+        values[21] = 1                      # NumCopies
+        values[24:26] = [595,842]            # PageSize, points
+        values[29:31] = list(cls.RASTER_SIZE)
+        values[32:35] = [8,8,cls.RASTER_SIZE[0]]
+        values[35:37] = [0,0]               # Chunked, DeviceGray
+        values[38] = 8                      # cupsRowCount, PPD default
+        with Path(path).open('wb') as stream:
+            stream.write(b'RaSt'+struct.pack('>64s64s64s64s41I',b'',b'',b'',b'',*values))
+            for top in range(0,image.height,64):
+                if cancel.is_set():
+                    raise Cancelled('Print preparation cancelled. No data was sent.')
+                stream.write(image.crop((0,top,image.width,min(top+64,image.height))).tobytes())
+
+    @classmethod
+    def profile(cls,driver):
+        sha = hashlib.sha256(Path(driver['filter']).read_bytes()).hexdigest()
+        ppd_sha = hashlib.sha256(Path(driver['ppd']).read_bytes()).hexdigest()
+        if sha not in cls.FILTER_SHA256 or ppd_sha!=cls.PPD_SHA256:
+            raise PrinterError('Actual-size PDF printing needs the checked Rongta F11 driver. '
+                               'Run the installer again. No data was sent.')
+        return {'contract':cls.CONTRACT,'filter_sha256':sha,'ppd_sha256':ppd_sha,
+                'raster_pixels':list(cls.RASTER_SIZE),'vendor_zoom_pixels':list(cls.ZOOM_SIZE),
+                'vendor_top_rows':cls.TOP,'printable_box_pixels':list(cls.PRINTABLE_BOX)}
 
 
 def packet(command, payload, acknowledge=True):
@@ -70,6 +150,28 @@ def ensure_eject_feed(data, millimetres=EJECT_FEED_MM):
         return data[:start] + feed, {"eject_feed": "lengthened", "driver_feed_mm": driver_mm, "feed_mm": millimetres}
     feed = packet(FEED_COMMAND, bytes([1]) + struct.pack("<H", millimetres))
     return data + feed, {"eject_feed": "appended", "feed_mm": millimetres}
+
+
+def actual_size_controls(data, config):
+    """The pinned filter can misread its non-NUL-terminated 'density,8' buffer.
+
+    Fix only its darkness command to the exact values it was asked to encode;
+    never rewrite image packets, or accept an otherwise unexpected job.
+    """
+    try:
+        found = packets(data)
+    except ValueError as exc:
+        raise PrinterError('The F11 driver produced invalid data. No data was sent.') from exc
+    if [p[2] for p in found[:4]] != [17,7,4,11] or sum(p[2]==4 for p in found)!=1:
+        raise PrinterError('Unexpected F11 driver controls. No data was sent.')
+    start,end,_,payload = found[2]
+    if (found[0][3] != bytes([2 if config['media']==103 else 0]) or found[1][3] != bytes([16])
+            or len(payload)!=3 or payload[:2]!=bytes([3,config['density']])):
+        raise PrinterError('The F11 driver settings differ from the approved settings. No data was sent.')
+    expected = bytes([3,config['density'],8])
+    return data[:start]+packet(4,expected)+data[end:], {
+        'darkness_payload_hex':expected.hex(),'vendor_darkness_payload_hex':payload.hex(),
+        'normalised':payload!=expected}
 
 
 def ppd_information(path):
@@ -186,9 +288,14 @@ def prepare_job(png_bytes, metadata, config, directory, cancel, update):
     directory = Path(directory)
     directory.mkdir(parents=True,exist_ok=True)
     input_file, raster, binary = (directory/n for n in ("feed.png","page.raster","job.bin"))
+    actual_pdf = metadata.get('size_contract') == F11Actual.CONTRACT
+    geometry = F11Actual.profile(driver) if actual_pdf else None
     with Image.open(io.BytesIO(png_bytes)) as image:
         if image.width > image.height:
             image = image.transpose(Image.Transpose.ROTATE_90)
+        if actual_pdf:
+            image = F11Actual.driver_raster(image)
+            F11Actual.write_raster(image,raster,cancel)
         image.save(input_file,dpi=(203,203))
     options_string = " ".join(f"{key}={value}" for key,value in options.items())
     command = [driver["cupsfilter"],"-i","image/png","-p",driver["ppd"],"-m","application/vnd.cups-raster"]
@@ -198,7 +305,8 @@ def prepare_job(png_bytes, metadata, config, directory, cancel, update):
     log = directory/"driver.log"
     update("Preparing the page with the F11 driver. Nothing has been sent yet.")
     env = {**os.environ,"PPD":driver["ppd"],"LC_ALL":"C"}
-    run_stage(command,raster,log,cancel,env=env)
+    if not actual_pdf:
+        run_stage(command,raster,log,cancel,env=env)
     with raster.open('rb') as stream:
         if stream.read(4) not in (b'RaSt',b'tSaR',b'RaS2',b'2SaR',b'RaS3',b'3SaR'):
             raise PrinterError("CUPS did not produce a recognised raster file. No data was sent.")
@@ -206,16 +314,25 @@ def prepare_job(png_bytes, metadata, config, directory, cancel, update):
         run_stage([driver["filter"],"1","thermal-prep","Prepared page","1",options_string],binary,log,cancel,env=env,stdin=stream)
     # Refuse tiled output before any Bluetooth transfer.
     grids = re.findall(r"xpages = (\d+)x.*?ypages = (\d+)x", log.read_text(errors="replace"))
-    if not grids or any(grid != ("1", "1") for grid in grids):
+    if not actual_pdf and (not grids or any(grid != ("1", "1") for grid in grids)):
         raise PrinterError("CUPS did not confirm one page. Nothing was sent. Check driver.log.")
     data = binary.read_bytes()
     if not 20 <= len(data) <= MAX_JOB or not data.startswith(bytes.fromhex("a31e1c")):
         raise PrinterError("The driver output does not match the F11 packet header observed in our earlier tests. No data was sent.")
+    controls = None
+    if actual_pdf:
+        (directory/'vendor-job.bin').write_bytes(data)
+        data,controls = actual_size_controls(data,config)
     data, eject = ensure_eject_feed(data)
+    binary.write_bytes(data)  # Diagnostics retain the exact bytes returned for transmission.
     diagnostics = {"driver":driver,"options":options,"bytes":len(data),"eject":eject,
                    "preview_sha256":hashlib.sha256(png_bytes).hexdigest(),
                    "job_sha256":hashlib.sha256(data).hexdigest(),"header_hex":data[:64].hex(),
                    "landscape_rotated_for_feed":metadata.get("orientation")=="landscape"}
+    if actual_pdf:
+        diagnostics['geometry'] = geometry
+        diagnostics['raster_sha256'] = hashlib.sha256(raster.read_bytes()).hexdigest()
+        diagnostics['controls'] = controls
     return data, diagnostics
 
 

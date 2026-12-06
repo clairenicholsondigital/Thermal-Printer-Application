@@ -88,11 +88,12 @@ function updates() {
 }
 
 const browser = await chromium.launch({executablePath:chrome, headless:true, args:['--no-sandbox']});
-async function open({width, height, touch}) {
+async function open({width, height, touch, correctionReply}) {
   const context = await browser.newContext({viewport:{width, height}, isMobile:false, hasTouch:touch});
   const page = await context.newPage(); page.setDefaultTimeout(8000);
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   const p = printer(), u = updates(), converts = [];
+  if (correctionReply) await page.route('**/api/size-correction',async route=>route.fulfill(await correctionReply));
   await page.route('**/api/printer/**', async route => {
     const url = new URL(route.request().url()); const body = route.request().postData() ? JSON.parse(route.request().postData()) : {};
     const r = p.handle(url.pathname, body); await route.fulfill({status:r.status || 200, contentType:'application/json', body:JSON.stringify(r.json)});
@@ -131,7 +132,34 @@ async function applied(page, converts, work) {
 }
 
 try {
-  for (const size of [{width:480, height:800, touch:true}, {width:800, height:480, touch:true}, {width:1024, height:600, touch:true}, {width:1280, height:800, touch:false}, {width:1920, height:1080, touch:false}]
+  // Delayed/failed size-setting loads cannot silently prepare a picture with unity scaling.
+  let releaseCorrection;
+  const delayedReply = new Promise(resolve=>{releaseCorrection=resolve;});
+  const delayed = await open({width:390,height:844,touch:true,correctionReply:delayedReply});
+  await delayed.page.setInputFiles('#file',path.join(FIXTURES,'board-50x30mm.png'));
+  await delayed.page.waitForFunction(()=>job && busy);
+  eq(delayed.converts.length,0,'preparation waits for size settings');
+  releaseCorrection({json:{across:0.91,along:0.83,saved:true}});
+  await delayed.page.waitForFunction(()=>result&&!busy);
+  eq([delayed.converts[0].settings.across,delayed.converts[0].settings.along],[0.91,0.83]);
+  await delayed.context.close();
+  const failed = await open({width:390,height:844,touch:true,correctionReply:Promise.resolve({status:503,json:{error:'unavailable'}})});
+  await failed.page.setInputFiles('#file',path.join(FIXTURES,'board-50x30mm.pdf'));
+  await failed.page.locator('#error').waitFor({state:'visible'});
+  eq(failed.converts.length,0,'failed size-setting load does not silently prepare a scaled job');
+  ok(await failed.page.locator('#print-page').isDisabled());
+  await failed.page.locator('#adjust').evaluate(el=>el.open=true);
+  await applied(failed.page,failed.converts,()=>failed.page.locator('label.look').filter({has:failed.page.locator('input[name=size][value=actual]')}).click());
+  eq([failed.converts[0].settings.across,failed.converts[0].settings.along],[1,1],'PDF actual size is independent of saved corrections');
+  eq(await failed.page.locator('#size-note').textContent(),'Actual size: A4 page, original scale and positions.');
+  await Promise.all([failed.page.waitForResponse(r=>r.url().endsWith('/api/printer/action')),failed.page.locator('#print-page').click()]);
+  failed.p.finishPrint();await settle(failed.page);
+  await failed.page.locator('#outcome-squashed').click();
+  await failed.page.waitForFunction(()=>document.getElementById('outcome-title').textContent==='Printed squashed');
+  ok((await failed.page.locator('#recovery').textContent()).includes('Download diagnostics from Printer'),'PDF print guidance preserves the PDF scale');
+  ok(!(await failed.page.locator('#recovery').textContent()).includes('Correct the print size'));
+  await failed.context.close();
+  for (const size of [{width:360, height:800, touch:true}, {width:390, height:844, touch:true}, {width:480, height:800, touch:true}, {width:800, height:480, touch:true}, {width:1024, height:600, touch:true}, {width:1280, height:800, touch:false}, {width:1440, height:900, touch:false}, {width:1920, height:1080, touch:false}]
     .filter(s => !process.env.UI_WIDTHS || process.env.UI_WIDTHS.split(',').includes(String(s.width)))) {
     const W = size.width;
     const {context, page, errors, p, u, converts} = await open(size);
@@ -219,8 +247,20 @@ try {
     ok((await page.locator('#size-note').textContent()).startsWith('Fills the page: prints'));
     await page.locator('#adjust').evaluate(el => el.open = true);
     eq((await applied(page, converts, () => page.locator('.sizes').first().locator('.look').nth(1).click())).size, 'actual');
-    eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4 (standard F11 setting).', 'outer edge 51.5 × 31.5 mm: 50 × 30 mm to the centre of a 1.5 mm line');
+    eq(await page.locator('#size-note').textContent(), 'Actual size: A4 page, original scale and positions.');
+    eq([converts.at(-1).settings.across,converts.at(-1).settings.along,converts.at(-1).settings.crop],[1,1,false]);
+    ok(await page.locator('input[name=position]').first().evaluate(el => el.closest('fieldset').hidden));
+    ok(await page.locator('#comparison-tools').isHidden());
+    ok(await page.locator('#size-correction').isHidden());
     await layout(page, 'actual-size', W);
+    // Scaling remains available separately; its placement controls return.
+    await applied(page,converts,()=>page.locator('.sizes').first().locator('.look').first().click());
+    ok(await page.locator('input[name=position]').first().evaluate(el => !el.closest('fieldset').hidden));
+    // Legacy picture correction is retained for pictures, independently of the PDF path.
+    await page.locator('#clear').click();await page.locator('#dropzone').waitFor({state:'visible'});
+    await upload(page,'board-50x30mm.png');
+    await page.locator('#adjust').evaluate(el => el.open=true);
+    await applied(page,converts,()=>page.locator('.sizes').first().locator('.look').nth(1).click());
     // Top of the sheet: same size, different place.
     eq((await applied(page, converts, () => page.locator('.sizes').nth(1).locator('.look').nth(1).click())).position, 'top');
     eq(await page.locator('#size-note').textContent(), 'Prints at actual size: 52 × 32 mm on A4 (standard F11 setting).');
@@ -244,14 +284,9 @@ try {
     await page.locator('#size-check').click(); await page.waitForFunction(() => document.getElementById('filename').textContent === 'Size check sheet');
     await page.waitForFunction(() => !document.getElementById('settings').disabled && !document.getElementById('prepared').hidden);
     eq([converts.at(-1).settings.size, converts.at(-1).settings.mode], ['actual', 'threshold']);
-    ok((await page.locator('#size-note').textContent()).startsWith('Prints at actual size:'));
+    eq(await page.locator('#size-note').textContent(),'Actual size: A4 page, original scale and positions.');
     await layout(page, 'size-check-sheet', W);
-    await page.locator('#help-open').click(); await page.locator('#size-correction').evaluate(el => el.open = true);
-    eq(await page.locator('#correction-expected').textContent(), 'On the size check sheet, measure the line across (0 to 17, should be 170 mm) and the line along the paper (0 to 18, should be 180 mm).');
-    const sheetSettings = converts.at(-1).settings;
-    await page.locator('#measured-across').fill('168'); await page.locator('#measured-along').fill('183');
-    const refined = await applied(page, converts, () => page.locator('#save-correction').click());
-    ok(Math.abs(refined.across - sheetSettings.across * 168 / 170) < 0.001 && Math.abs(refined.along - sheetSettings.along * 183 / 180) < 0.001, `refined ${refined.across} ${refined.along}`);
+    ok(await page.locator('#size-correction').isHidden(),'PDF check sheet uses the PDF scale, independently of picture corrections');
     // Kept on the Pi: still there after the app reloads.
     await page.reload(); await page.waitForFunction(() => document.getElementById('correction-status').textContent !== '');
     ok((await page.locator('#correction-status').textContent()).startsWith('Correction for this printer'));

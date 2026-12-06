@@ -51,7 +51,7 @@
     check: () => ({title:'How did it come out?', text:state.task && state.task.status === 'failed' ? 'Printing stopped early.' : ''}),
     stuck: () => ({title:'Free the sheet', text:'Press the F11 feed button. Still stuck? Turn the printer off and on, then pull the sheet out gently.', button:'Paper is clear'}),
     blank: () => ({title:'Turn the paper over', text:loose() ? 'Only the shiny side prints. Put the sheet in the other way round.' : 'Only the shiny side prints. Load the pack the other way round.', button:'Paper is turned over'}),
-    distorted: () => ({title:'Printed squashed', text:'Very detailed pages can print squashed: make the page lighter or clean up the background. If prints always come out smaller, use Help → Correct the print size.', button:'Ready to try again'}),
+    distorted: () => ({title:'Printed squashed', text:pdfActual() ? 'Keep this sheet and measure its width and height. Download diagnostics from Printer before trying again.' : 'Very detailed pages can print squashed: make the page lighter or clean up the background. If prints always come out smaller, use Help → Correct the print size.', button:'Ready to try again'}),
     'no-response': () => ({title:'Nothing printed', text:'Check the printer is on and the paper is in, then try again.', button:'Ready to try again'}),
     visible: () => ({title:loose() ? 'Next sheet' : 'Next page', text:loose() ? 'Shiny side to the print head.' : 'Tear the page off at the fold.', button:'Ready'}),
     recovery: () => ({title:'Check the paper', text:'The last print may not have finished. Let it stop, take out the sheet and load a fresh one.', button:'Paper is ready'}),

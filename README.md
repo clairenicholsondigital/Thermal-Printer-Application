@@ -1,10 +1,10 @@
-# Thermal Prep 1.4.3
+# Thermal Prep 1.5.0
 
 A local PDF/image preparation and experimental Rongta F11 Bluetooth printing app for a Raspberry Pi 5 running **Raspberry Pi OS 64-bit with a desktop**. Upload a PDF, JPG or PNG, inspect the automatically prepared preview, connect the F11, then print one page. PNG and PDF downloads remain available.
 
-**Only `scripts/test-print.sh` has been confirmed by the user to print on their Raspberry Pi and Rongta F11. The application itself has not yet been confirmed on hardware.** The app retains that script’s PDF rendering and delivery path: render the prepared PDF at 203 DPI, convert to monochrome, use the existing official F11 driver, open a fresh RFCOMM connection on channel 1 and send 256-byte chunks with 50 ms pauses. Disconnect after every attempt. Which difference caused the original application failure has not been isolated.
+**Physical printing and repeatable dimensions still need validation on the Raspberry Pi and Rongta F11.** The user has confirmed `scripts/test-print.sh` printed successfully. A4 PDFs at Actual size now use a separate path that preserves the full PDF page at 203 DPI and passes one explicitly sized raster directly to the official F11 driver. Other preparation modes retain the previous PDF/CUPS path. All modes keep fresh RFCOMM connections, 256-byte chunks with 50 ms pauses, the paper journal, cancellation and no automatic retries.
 
-Version 1.2.1 separates print quality from Bluetooth delivery. Start with **density 8**, A4, driver mode 5 and the paper-feed setting matching your paper. Density 1 or 15 can be selected under **Print quality, paper & setup**. The working terminal script still uses density 15. Old unversioned preferences migrate once to the moderate-density baseline; newly saved density and paper choices survive restarts. The single-page CUPS check remains. “Data sent” is not a physical-print acknowledgement. Mid-page resume is not supported.
+Start with density 8 and the paper setting matching your paper. Density 1 and 15 remain available. “Data sent” does not confirm a successful physical print.
 
 ## Install once, then update in the app
 
@@ -188,35 +188,23 @@ Sources accompanying the supplied research: [Rongta F11 support](https://rongtag
 python3 -m unittest discover -s tests -v
 ```
 
-## Standard size and the size check sheet (1.4.3)
+## Actual size for A4 PDFs (1.5.0)
 
-Actual size should be right straight away on any F11, and fine-tuning should take one measurement:
+Open your A4 PDF, choose **Adjust → Actual size**, then **Print**. A 100 × 50 mm rectangle stays at its original physical scale and page position. The whole PDF page is retained; the app does not crop around the drawing, centre it, add a new border or shrink it to fit. Landscape pages and PDF rotation are supported.
 
-- **Standard F11 setting** applies until a printer is measured: across 95.3% (the driver fits the 1,678-dot A4 width into the head's 1,599 dots) and along 88% (measured on our F11 in December 2026).
-- **Help → Correct the print size → Print the size check sheet** opens an exact A4 page at Actual size with a 170 mm line across and a 180 mm line along the paper, marked every centimetre. Measure the two lines and enter them; long lines make a 0.5 mm ruler error worth only about 0.3%.
-- The correction is kept **on the Pi** (`~/.config/thermal-prep/size-correction.json`, beside the printer settings), so it survives updates and browser changes. A correction saved in the browser by 1.4.2 moves there automatically. **Back to standard** removes it.
-- The line beside Print says which is in use: "(standard F11 setting)" or "(corrected for this printer)".
+- Saved picture corrections do not affect this path. Placement, border, crop and rotation controls are hidden while it is selected.
+- If ink is outside the checked F11 driver's supported area, preparation stops with an explanation. Move the content inside the original A4 PDF. Nothing is silently clipped or shrunk.
+- Non-A4 pages and PDFs with a different cropped page boundary are rejected in this mode. Export a full A4 PDF, or select **Fill A4** when scaling is wanted.
+- The preview and downloaded PDF preserve the original page coordinates. A single driver adapter handles the vendor's built-in resize. Only the checksum-pinned official x86_64 and Raspberry Pi aarch64 builds are supported for this route.
+- Printing still requires your explicit click. A no-paper check validates preparation and connection; physical paper measurements remain a separate check.
 
-If the F11 feeds a slightly different amount each time, no correction can remove that variation; the size check sheet shows how consistent it is.
+The source PDF supplies the physical dimensions; there is no need to tell the app the rectangle's size. Native 203 DPI introduces dot rounding (about 0.125 mm per dot). Variable paper movement cannot be repaired by a fixed scaling factor.
 
-## Size correction and Top placement (1.4.2)
+## Pictures, Fill A4 and existing size corrections
 
-The first actual-size print of a 100 × 50 mm board measured 95 × 40 mm. About 5% across matches the Rongta driver fitting the 1,678-dot A4 width into the head's 1,599 dots; the rest along the paper is this printer's paper feed. Rather than guess, the app is corrected from a ruler:
+**Fill A4** remains the default and can enlarge or reduce artwork. JPG/PNG Actual size retains the earlier picture preparation behaviour: source image DPI, trimming, placement and saved per-axis corrections. Images without DPI still use the explicitly reported 96 DPI assumption. These picture modes are separate from the new A4 PDF path.
 
-- **Help → Correct the print size** shows what the last page should measure ("100 mm across and 50 mm along the paper"). Enter what the ruler says and **Save correction**. Every later print, in Actual size and Fill A4, is pre-stretched in each direction, so sizes are right and circles stay round. **Reset** removes it. The correction is kept in the Pi's browser storage.
-- With no correction the prepared page is byte-for-byte the same as before.
-- Sideways pages are turned upright by the driver, so their width runs along the paper; the correction follows that.
-- **Adjust → Place it on the sheet: Middle / Top.** Top puts the drawing just inside the border at the end of the sheet that comes out first. Its size never changes.
-
-## Actual size (1.4.1)
-
-**Adjust → Size on A4** chooses **Fill A4** (the default: the drawing is enlarged or reduced to fill the sheet inside the white border) or **Actual size** (the drawing prints at its real size, centred on an A4 page at the printer's 203 DPI). The line beside Print says what will happen, e.g. "Prints at actual size: 83 × 52 mm on A4."
-
-- PDFs use the page size written in the PDF, so a KiCad *File → Print → Print to File* PDF at scale 1:1 prints at real size whatever paper size it was saved on.
-- JPG/PNG use the resolution stored in the picture. If there is none, actual size assumes a screen picture (96 pixels per inch) and says so; phone photos usually claim 72 DPI and will be far too big.
-- Blank paper around the drawing is always trimmed in actual size (this never changes the scale); the drawing is centred.
-- Anything bigger than A4 inside the border is shrunk to fit with a warning giving its real size, so Print asks before printing it.
-- Accuracy on paper depends on the F11's paper feed; across the head the printer is exact to a dot (0.125 mm). Check a ruler against the first print.
+Existing correction preferences remain on the Pi, but an A4 PDF at Actual size does not use them. The old standard values (across 0.9529, along 0.88) were empirical starting values, not verified universal F11 physical constants. Picture preparation waits for size preferences to load; a load failure is shown instead of silently using a different scale. The correction panel is hidden for A4 PDFs at Actual size.
 
 ## One-screen interface (1.4.0)
 
