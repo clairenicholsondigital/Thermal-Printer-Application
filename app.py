@@ -14,7 +14,7 @@ import time
 from urllib.parse import unquote, urlsplit
 import uuid
 
-from converter import (ConversionError, Settings, export_result, inspect_upload, render_page,
+from converter import (ConversionError, Settings, export_result, inspect_upload, render_page, render_actual_pdf,
                        STANDARD_CORRECTION, size_check_pdf)
 from PIL import Image
 from bluetooth_link import PrinterError
@@ -224,7 +224,8 @@ class Handler(BaseHTTPRequestHandler):
                 with Image.open(job["dir"] / "source.png") as image:
                     original = image.convert("RGB")
             else:
-                original = render_page(job["dir"] / "source.pdf", settings.page, job["dir"])
+                render = render_actual_pdf if settings.size == 'actual' else render_page
+                original = render(job["dir"] / "source.pdf", settings.page, job["dir"])
             result_id = uuid.uuid4().hex
             directory = job["dir"] / result_id
             try:

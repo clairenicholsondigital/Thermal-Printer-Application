@@ -21,16 +21,25 @@ function sizeValue() { return document.querySelector('input[name=size]:checked')
 function positionValue() { return document.querySelector('input[name=position]:checked')?.value || 'middle'; }
 // This printer's size correction (printed ÷ intended). Kept on the Pi; the standard F11 setting until one is measured.
 let sizeCorrection = null;
+let correctionReady;
+let correctionError = '';
+const pdfActual = () => !!job && job.kind === 'pdf' && sizeValue() === 'actual';
 function correction() { return sizeCorrection ? {across:sizeCorrection.across, along:sizeCorrection.along} : {across:1, along:1}; }
 async function loadCorrection() {
-  try { const r = await fetch('/api/size-correction', {cache:'no-store'}); if (r.ok) sizeCorrection = await r.json(); } catch {}
+  try {
+    const r = await fetch('/api/size-correction', {cache:'no-store', signal:AbortSignal.timeout(10000)});
+    if (!r.ok) throw new Error('The print size settings could not be loaded. Reload the app to try again.');
+    const data = await r.json();
+    if (![data.across, data.along].every(v => Number.isFinite(v) && v >= 0.5 && v <= 1.5)) throw new Error('The print size settings could not be read. Reload the app.');
+    sizeCorrection = data;
+  } catch { correctionError = 'The print size settings could not be loaded. Reload the app to try again.'; showCorrection(); return false; }
   // 1.4.2 kept a measured correction in this browser: move it onto the Pi once.
   const old = localStorage.getItem('thermalprep.correction');
   if (old) {
     try { const c = JSON.parse(old); if (sizeCorrection && !sizeCorrection.saved) sizeCorrection = await api('/api/size-correction', JSON.stringify({across:c.across, along:c.along}), {'Content-Type':'application/json'}); } catch {}
     localStorage.removeItem('thermalprep.correction');
   }
-  showCorrection();
+  showCorrection(); return true;
 }
 function setChoice(name, value) { const input = document.querySelector(`input[name=${name}][value="${value}"]`); if (input) input.checked = true; }
 function setLook(value) { (document.querySelector(`input[name=look][value="${value}"]`) || document.querySelector('input[name=look][value="diagram"]')).checked = true; }
@@ -48,10 +57,11 @@ function toneChanged() {
 }
 function settings() {
   toneChanged();
-  return {page:Number($('page').value), paper:'a4', dpi:203, orientation:$('orientation').value, rotation:Number($('rotation').value),
+  const values = {page:Number($('page').value), paper:'a4', dpi:203, orientation:$('orientation').value, rotation:Number($('rotation').value),
     crop:$('crop').checked, margin:Number($('margin').value), mode:$('mode').value, threshold:Number($('threshold').value),
     brightness:Number($('brightness').value), contrast:Number($('contrast').value), coloured_lines:$('coloured_lines').checked,
     sharpen:$('sharpen').checked, clean_background:$('clean_background').checked, size:sizeValue(), position:positionValue(), ...correction()};
+  return pdfActual() ? {...values, across:1, along:1, crop:false, rotation:0, orientation:'auto'} : values;
 }
 
 // Friendly document name: "Screenshot_20261205_143957_com_android_chrome_Chrome.jpg" → "Screenshot · 5 Dec".
@@ -81,12 +91,21 @@ function documentControls() {
   const original = $('view').value === 'original';
   $('prepared').hidden = !result || original; $('original').hidden = !result || !original;
   $('prepared').classList.toggle('outdated', dirty);
+  const originalPage = pdfActual();
+  document.querySelector('input[name=position]').closest('fieldset').hidden = originalPage;
+  for (const id of ['orientation','rotation','crop','margin']) $(id).closest('label').hidden = originalPage;
+  $('orientation').closest('.field-pair').hidden = originalPage;
+  $('comparison-tools').hidden = originalPage;
+  $('size-correction').hidden = originalPage;
   const chip = PAPER[mediaValue()]; $('paper-chip-label').textContent = chip.chip; $('paper-open').setAttribute('aria-label', `Paper: ${chip.name}. Change paper`);
   // How big it will come out, so the size can be checked before a sheet is used.
   const mm = result && result.content_mm, shrunk = result && result.settings.size === 'actual' && !result.actual_size;
   $('size-note').hidden = !mm;
   const corrected = !result || !result.correction || (result.correction[0] === 1 && result.correction[1] === 1) ? '' : sizeCorrection && sizeCorrection.saved ? ' (corrected for this printer)' : ' (standard F11 setting)';
-  if (mm) $('size-note').textContent = result.actual_size ? `Prints at actual size: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm on A4${corrected}.` : shrunk ? `Too big for actual size, so shrunk to fit: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.` : `Fills the page: prints ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.`;
+  if (result && result.size_contract === 'f11-a4-pdf-actual-v1') {
+    $('size-note').hidden = false;
+    $('size-note').textContent = 'Actual size: A4 page, original scale and positions.';
+  } else if (mm) $('size-note').textContent = result.actual_size ? `Prints at actual size: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm on A4${corrected}.` : shrunk ? `Too big for actual size, so shrunk to fit: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.` : `Fills the page: prints ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.`;
   $('guide-paper').textContent = loose() ? 'Load one A4 sheet, shiny side to the print head.' : 'Check the folded pack can feed freely.';
 }
 // Changes apply by themselves (the server prepares the page again).
@@ -133,9 +152,10 @@ function imageLoaded(element, url) { return new Promise((resolve, reject) => { e
 async function convert(comparison=null) {
   clearTimeout(preparationTimer);
   if (!job || busy) return;
-  if (!$('margin').checkValidity()) { $('margin').reportValidity(); return; }
+  if (!pdfActual() && !$('margin').checkValidity()) { $('margin').reportValidity(); return; }
   clearError(); setBusy(true); downloads(false); message('Getting your page ready…');
   try {
+    if (!pdfActual() && !await correctionReady) throw new Error(correctionError || 'The print size settings could not be loaded. Reload the app.');
     const data = await api('/api/convert', JSON.stringify({id:job.id, settings:settings(), comparison}), {'Content-Type':'application/json'});
     await Promise.all([imageLoaded($('original'), data.base + 'original.png'), imageLoaded($('prepared'), data.base + 'thermal.png')]);
     result = data; dirty = false;
@@ -222,7 +242,7 @@ function showCorrection() {
     : e.sheet ? 'On the size check sheet, measure the line across (0 to 17, should be 170 mm) and the line along the paper (0 to 18, should be 180 mm).'
     : `Your last page should measure ${Math.round(e.across)} mm across and ${Math.round(e.along)} mm along the paper.`;
   $('save-correction').disabled = !e || !sizeCorrection;
-  if (!sizeCorrection) { $('correction-status').textContent = ''; return; }
+  if (!sizeCorrection) { $('correction-status').textContent = correctionError; return; }
   $('correction-status').textContent = sizeCorrection.saved ? `Correction for this printer: across ${percent(sizeCorrection.across)}, along ${percent(sizeCorrection.along)}.`
     : `Standard F11 setting: across ${percent(sizeCorrection.across)}, along ${percent(sizeCorrection.along)}. Print the size check sheet to fine-tune it for this printer.`;
   $('reset-correction').hidden = !sizeCorrection.saved;
@@ -244,4 +264,4 @@ $('reset-correction').addEventListener('click', async () => {
 });
 document.getElementById('size-correction').addEventListener('toggle', showCorrection);
 document.addEventListener('preview-state', showCorrection);
-loadCorrection();
+correctionReady = loadCorrection();

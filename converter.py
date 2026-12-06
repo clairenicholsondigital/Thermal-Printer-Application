@@ -179,6 +179,92 @@ def pdf_page_size_mm(source, page):
     return float(match[1]) / 72 * 25.4, float(match[2]) / 72 * 25.4
 
 
+def render_actual_pdf(source, page, directory):
+    """Render the full A4 MediaBox at native resolution, without inferring DPI or cropping ink."""
+    info = run_poppler(['pdfinfo','-box','-f',str(page),'-l',str(page),str(source)],15).decode('utf-8',errors='replace')
+    boxes = {}
+    for name in ('MediaBox','CropBox'):
+        match = re.search(r'^(?:Page\s+\d+\s+)?'+name+r':\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)',info,re.M)
+        if not match:
+            raise ConversionError('The PDF page dimensions could not be read. Export an A4 PDF and open it again.')
+        boxes[name] = tuple(map(float,match.groups()))
+    media = boxes['MediaBox']
+    mm = sorted(((media[2]-media[0])*25.4/72,(media[3]-media[1])*25.4/72))
+    if any(abs(a-b)>0.2 for a,b in zip(mm,(210,297))):
+        raise ConversionError('Actual size needs an A4 PDF page. Export this page as A4, or choose Fill A4. It has not been shrunk.')
+    if any(abs(a-b)>0.02 for a,b in zip(media,boxes['CropBox'])):
+        raise ConversionError('This PDF has a cropped page boundary. Export a full A4 PDF to keep its positions and size.')
+    directory = Path(directory)
+    run_poppler(['pdftoppm','-f',str(page),'-l',str(page),'-singlefile','-r','203','-png',
+                 str(source),str(directory/'actual-source')],60)
+    with Image.open(directory/'actual-source.png') as image:
+        result = image.convert('RGB')
+    from printer_driver import F11Actual
+    if any(abs(a-b)>3 for a,b in zip(sorted(result.size),F11Actual.PAGE_SIZE)):
+        raise ConversionError('The PDF page does not render at A4 dimensions. Export a standard A4 PDF and open it again.')
+    result.info['a4_pdf_actual'] = True
+    result.info['dpi'] = (203,203)
+    return result
+
+
+def prepare_actual_pdf(original, settings):
+    from printer_driver import F11Actual
+    from bluetooth_link import PrinterError
+    if settings.dpi != 203 or settings.paper != 'a4':
+        raise ConversionError('Actual-size PDFs use A4 at 203 DPI for the Rongta F11.')
+    landscape = original.width > original.height
+    grey = tone_image(original,settings)
+    mono = monochrome(grey,settings)
+    feed = mono.transpose(Image.Transpose.ROTATE_90) if landscape else mono
+    try:
+        F11Actual.check_printable(feed)
+    except PrinterError as exc:
+        raise ConversionError(str(exc)) from exc
+    # Poppler rounds the outer page edge up; pad/crop only blank edge pixels.
+    size = F11Actual.PAGE_SIZE[::-1] if landscape else F11Actual.PAGE_SIZE
+    page = Image.new('1',size,1)
+    page.paste(mono,(0,0))
+    box = F11Actual.ink_box(page)
+    black = page.convert('L').histogram()[0]
+    coverage = 100*black/(page.width*page.height)
+    warnings = []
+    if not black:
+        warnings.append('The output has no black pixels. Check the original PDF and darkness.')
+    elif coverage < 0.05:
+        warnings.append('Very little of this page will print. Zoom in and check that the details are still present.')
+    if coverage > 45:
+        warnings.append('This page has heavy black coverage. Check that shaded components have not merged together.')
+    return page, {'width':page.width,'height':page.height,'dpi':203,
+        'paper_mm':[297,210] if landscape else [210,297],
+        'orientation':'landscape' if landscape else 'portrait',
+        'actual_size':True,'correction':[1,1],'size_contract':F11Actual.CONTRACT,
+        'preserve_pdf_positions':True,'content_mm':None if box is None else
+            [round((box[2]-box[0])*25.4/203,1),round((box[3]-box[1])*25.4/203,1)],
+        'black_pixels':black,'coverage':round(coverage,3),'warnings':warnings,
+        'settings':asdict(replace(settings,across=1,along=1,crop=False,rotation=0))}
+
+
+def tone_image(image, settings):
+    image = image.convert('RGB')
+    if settings.coloured_lines:
+        r,g,b = image.split()
+        grey = ImageChops.darker(ImageChops.darker(r,g),b)
+    else:
+        grey = ImageOps.grayscale(image)
+    if settings.clean_background:
+        grey = clean_paper_background(grey)
+    grey = ImageEnhance.Brightness(grey).enhance(settings.brightness)
+    grey = ImageEnhance.Contrast(grey).enhance(settings.contrast)
+    if settings.sharpen:
+        grey = grey.filter(ImageFilter.UnsharpMask(radius=0.7,percent=90,threshold=3))
+    return grey
+
+
+def monochrome(image, settings):
+    return image.convert('1',dither=Image.Dither.FLOYDSTEINBERG) if settings.mode == 'dither' else image.point(
+        lambda p:255 if p >= settings.threshold else 0,mode='1')
+
+
 PAPER_WINDOW = 29      # about 240 px at 1/8 scale: larger than a solid block, so blocks are not bleached
 DARKEST_PAPER = 96     # never treat anything darker than this as paper
 WHITE_FROM = 232       # after levelling, lighter than this is paper
@@ -279,17 +365,7 @@ def prepare_image(original, settings):
     size = (max(1, round(image.width*sx)), max(1, round(image.height*sy)))
     fit = scale
     image = image.resize(size, Image.Resampling.LANCZOS)
-    if settings.coloured_lines:
-        r, g, b = image.split()
-        grey = ImageChops.darker(ImageChops.darker(r, g), b)
-    else:
-        grey = ImageOps.grayscale(image)
-    if settings.clean_background:
-        grey = clean_paper_background(grey)
-    grey = ImageEnhance.Brightness(grey).enhance(settings.brightness)
-    grey = ImageEnhance.Contrast(grey).enhance(settings.contrast)
-    if settings.sharpen:
-        grey = grey.filter(ImageFilter.UnsharpMask(radius=0.7, percent=90, threshold=3))
+    grey = tone_image(image,settings)
     page = Image.new("L", (width, height), 255)
     if settings.position == "top":
         # The top of the sheet as it comes out of the printer, just inside the border. The driver turns a
@@ -298,10 +374,7 @@ def prepare_image(original, settings):
     else:
         where = ((width-grey.width)//2, (height-grey.height)//2)
     page.paste(grey, where)
-    if settings.mode == "dither":
-        mono = page.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
-    else:
-        mono = page.point(lambda p: 255 if p >= settings.threshold else 0, mode="1")
+    mono = monochrome(page,settings)
     hist = mono.convert("L").histogram()
     black = hist[0]
     coverage = 100 * black / (width * height)
@@ -356,26 +429,35 @@ def export_result(original, settings, directory, comparison=None):
         raise ConversionError("Prepare A4 at 203 DPI for the Rongta F11.")
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    mono, metadata = comparison_page(original, settings, comparison) if comparison is not None else prepare_image(original, settings)
+    actual_pdf = original.info.get('a4_pdf_actual') is True and settings.size == 'actual'
+    if actual_pdf and comparison is not None:
+        raise ConversionError('Actual size keeps the whole PDF page. Choose Fill A4 to make a detail comparison.')
+    mono, metadata = prepare_actual_pdf(original,settings) if actual_pdf else (
+        comparison_page(original, settings, comparison) if comparison is not None else prepare_image(original, settings))
     mono.save(directory / "thermal.png", dpi=(settings.dpi, settings.dpi), optimize=True)
     # Flate compression of pixel data. No JPEG encoding and no second conversion.
     w, h = [mm / 25.4 * 72 for mm in metadata["paper_mm"]]
-    pdf = canvas.Canvas(str(directory / "thermal.pdf"), pagesize=(w, h), pageCompression=1)
+    pdf = canvas.Canvas(str(directory / "thermal.pdf"), pagesize=(w, h), pageCompression=1, invariant=1)
     pdf.setTitle("Thermal Prep - prepared artwork")
     pdf.setAuthor("Thermal Prep")
-    pdf.drawImage(ImageReader(mono), 0, 0, width=w, height=h)
+    if actual_pdf:
+        # One PDF point scale: avoid stretching the ceil-rounded raster onto the page.
+        iw,ih = mono.width*72/203,mono.height*72/203
+        pdf.drawImage(ImageReader(mono),0,h-ih,width=iw,height=ih)
+    else:
+        pdf.drawImage(ImageReader(mono), 0, 0, width=w, height=h)
     pdf.showPage()
     pdf.save()
     # Match the successful Pi script BEFORE approval. Printing consumes these cached bytes.
     from printer_driver import render_prepared_pdf
-    final_png, _ = render_prepared_pdf((directory / "thermal.pdf").read_bytes(), directory,
-                                      threading.Event(), lambda message: None)
+    final_png = (directory/'thermal.png').read_bytes() if actual_pdf else render_prepared_pdf(
+        (directory / "thermal.pdf").read_bytes(), directory, threading.Event(), lambda message: None)[0]
     (directory / "thermal.png").write_bytes(final_png)
     with Image.open(io.BytesIO(final_png)) as final:
         metadata.update(width=final.width, height=final.height,
                         black_pixels=final.convert("L").histogram()[0])
         metadata["coverage"] = round(100*metadata["black_pixels"]/(final.width*final.height),3)
-    metadata["preview_stage"] = "driver-input"
+    metadata["preview_stage"] = "pdf-actual-size" if actual_pdf else "driver-input"
     metadata["preview_sha256"] = hashlib.sha256(final_png).hexdigest()
     preview = original.copy()
     preview.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
@@ -422,4 +504,3 @@ def size_check_pdf(path):
     c.drawString(45 * mm, 135 * mm, "and enter the two measurements in millimetres.")
     c.showPage()
     c.save()
-

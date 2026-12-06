@@ -241,7 +241,7 @@ class PrinterService:
 
     @staticmethod
     def job_key(snapshot,config):
-        return hashlib.sha256(snapshot[0]+json.dumps(config,sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(snapshot[0]+json.dumps({'metadata':snapshot[1],'config':config},sort_keys=True).encode()).hexdigest()
 
     def prepare(self,snapshot,config,kind):
         import shutil
