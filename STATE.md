@@ -14,8 +14,9 @@ Fill A4 and the previous picture preparation path remain available separately.
 Implemented in app.py, converter.py and printer_driver.py. The official F11
 encoder is retained; one inverse geometric transform feeds it an explicit CUPS
 raster, bypassing CUPS image DPI inference/fitting. Binary and PPD hashes are
-pinned. A varying final darkness-control byte observed in the vendor output is
-normalised to the requested value 8 with a fresh CRC; image packets are retained.
+pinned. Varying darkness/feed parameters observed in the vendor output are
+normalised to the requested darkness value 8 and intended 60 mm eject feed,
+with fresh CRCs across all print modes; image packets are retained.
 The checked print cache includes metadata, preventing reuse across size modes.
 The UI hides irrelevant geometry/calibration controls for PDF Actual size and
 shows original scale/positions. Picture preparation waits for saved corrections;
@@ -23,9 +24,10 @@ failed loading is shown instead of silently changing scale.
 
 Validation: 111 Python tests passed. The full browser suite passed 1,159 checks
 at 360, 390, 480, 800, 1024, 1280, 1440 and 1920 pixels with real file conversion
-and simulated printer/update operations. Twelve real-driver jobs passed on
+and simulated printer/update operations. A final focused run passed 297 browser
+checks at 390 and 1280 px. Twenty-eight real-driver jobs passed on
 x86_64 and emulated Pi aarch64; source and decoded positions/dimensions match
-within two dots, repeats match hashes, and matching cross-architecture cases
+within two dots, ten repeats per architecture match hashes, and matching cross-architecture cases
 also match hashes. See VALIDATION.md and scripts/verify-f11-actual.py.
 
 UI measurement (original → updated, same 900 px viewport height): at 390 px,

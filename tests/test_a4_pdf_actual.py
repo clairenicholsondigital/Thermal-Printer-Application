@@ -149,15 +149,17 @@ class RasterTests(unittest.TestCase):
         prefix=printer_driver.packet(17,b'\x00')+printer_driver.packet(7,b'\x10')
         image=printer_driver.packet(11,b'')+printer_driver.packet(13,b'image')+printer_driver.packet(12,b'')
         jobs=[]
-        for varying in (8,15,0):
-            data=prefix+printer_driver.packet(4,bytes([3,8,varying]))+image
-            checked,info=printer_driver.actual_size_controls(data,DEFAULTS)
-            self.assertTrue(checked.endswith(image))
+        for varying,feed_mm in ((8,19),(15,192),(0,65535)):
+            import struct
+            data=prefix+printer_driver.packet(4,bytes([3,8,varying]))+image+printer_driver.packet(8,b'\x01'+struct.pack('<H',feed_mm))
+            checked,info=printer_driver.stable_f11_controls(data,DEFAULTS)
+            self.assertIn(image,checked)
+            self.assertEqual(printer_driver.packets(checked)[-1][3],b'\x01\x3c\x00')
             jobs.append(checked)
         self.assertEqual(jobs[0],jobs[1]);self.assertEqual(jobs[1],jobs[2])
         for bad in (b'bad',prefix+printer_driver.packet(4,b'\x03\x0f\x08')+image):
             with self.assertRaises(printer_driver.PrinterError):
-                printer_driver.actual_size_controls(bad,DEFAULTS)
+                printer_driver.stable_f11_controls(bad,DEFAULTS)
 
     def test_unknown_driver_and_bad_page_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

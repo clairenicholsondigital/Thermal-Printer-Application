@@ -274,7 +274,10 @@ class DriverTests(unittest.TestCase):
                         Path(output).write_bytes(b'RaS2')
                         Path(log).write_text(confirmation)
                     else:
-                        Path(output).write_bytes(bytes.fromhex('a31e1c') + b'x' * 30)
+                        from printer_driver import packet
+                        Path(output).write_bytes(packet(17,b'\x00')+packet(7,b'\x10')+
+                            packet(4,b'\x03\x08\x08')+packet(11,b'')+packet(13,b'image')+
+                            packet(12,b'')+packet(8,b'\x01\x13\x00'))
                 with patch('printer_driver.find_driver', return_value=driver), patch('printer_driver.run_stage', side_effect=stage):
                     if accepted:
                         data, _ = prepare_job(png.getvalue(), metadata, DEFAULTS, directory, threading.Event(), lambda s: None)

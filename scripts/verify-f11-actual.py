@@ -81,6 +81,7 @@ def main():
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--qemu',type=Path)
     p.add_argument('--sysroot',type=Path)
+    p.add_argument('--repeats',type=int,default=10)
     args=p.parse_args();args.output.mkdir(parents=True,exist_ok=True)
     variants=['debian12_x64']+(['aarch64'] if args.qemu else [])
     reports=[];original_run=printer_driver.run_stage
@@ -97,7 +98,8 @@ def main():
                 command=[str(args.qemu),'-L',str(args.sysroot),'-E',
                          'LD_LIBRARY_PATH='+str(args.sysroot/'usr/lib/aarch64-linux-gnu'),*command]
             return original_run(command,*a,**kw)
-        cases=[('portrait',A4,40,70,8,101),('portrait-repeat',A4,40,70,8,101),
+        cases=[('portrait',A4,40,70,8,101),
+               *[(f'portrait-repeat-{i}',A4,40,70,8,101) for i in range(1,args.repeats)],
                ('moved',A4,70,140,8,101),('landscape',landscape(A4),50,40,8,101),
                ('light-folded',A4,40,70,1,103),('dark',A4,40,70,15,101)]
         hashes={}
@@ -117,7 +119,7 @@ def main():
             assert (folder/'driver/job.bin').read_bytes()==data
             actual,decoded=decoded_geometry(data)
             assert all(abs(a-b)<=2 for a,b in zip(actual,expected)),(architecture,name,actual,expected)
-            if name=='portrait-repeat':assert info['job_sha256']==hashes['portrait']
+            if name.startswith('portrait-repeat'):assert info['job_sha256']==hashes['portrait']
             hashes[name]=info['job_sha256'];decoded.save(folder/'decoded-valid-rows.png')
             row={'architecture':architecture,'case':name,'expected_bbox':expected,'decoded_bbox':actual,
                  'size_mm':[round((actual[2]-actual[0])*25.4/203,4),round((actual[3]-actual[1])*25.4/203,4)],

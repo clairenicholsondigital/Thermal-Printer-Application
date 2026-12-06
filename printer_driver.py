@@ -152,26 +152,33 @@ def ensure_eject_feed(data, millimetres=EJECT_FEED_MM):
     return data + feed, {"eject_feed": "appended", "feed_mm": millimetres}
 
 
-def actual_size_controls(data, config):
-    """The pinned filter can misread its non-NUL-terminated 'density,8' buffer.
+def stable_f11_controls(data, config):
+    """The pinned filter can misread copied control strings without a terminating NUL.
 
-    Fix only its darkness command to the exact values it was asked to encode;
+    Fix darkness and final eject to their intended values;
     never rewrite image packets, or accept an otherwise unexpected job.
     """
     try:
         found = packets(data)
     except ValueError as exc:
         raise PrinterError('The F11 driver produced invalid data. No data was sent.') from exc
-    if [p[2] for p in found[:4]] != [17,7,4,11] or sum(p[2]==4 for p in found)!=1:
+    if ([p[2] for p in found[:4]] != [17,7,4,11] or sum(p[2]==4 for p in found)!=1
+            or [p[2] for p in found[-2:]] != [12,8] or sum(p[2]==8 for p in found)!=1):
         raise PrinterError('Unexpected F11 driver controls. No data was sent.')
     start,end,_,payload = found[2]
     if (found[0][3] != bytes([2 if config['media']==103 else 0]) or found[1][3] != bytes([16])
             or len(payload)!=3 or payload[:2]!=bytes([3,config['density']])):
         raise PrinterError('The F11 driver settings differ from the approved settings. No data was sent.')
     expected = bytes([3,config['density'],8])
-    return data[:start]+packet(4,expected)+data[end:], {
+    data = data[:start]+packet(4,expected)+data[end:]
+    feed_start,feed_end,_,feed = found[-1]
+    if len(feed)!=3 or feed[0]!=1:
+        raise PrinterError('Unexpected F11 paper feed command. No data was sent.')
+    expected_feed = bytes([1])+struct.pack('<H',EJECT_FEED_MM)
+    return data[:feed_start]+packet(8,expected_feed)+data[feed_end:], {
         'darkness_payload_hex':expected.hex(),'vendor_darkness_payload_hex':payload.hex(),
-        'normalised':payload!=expected}
+        'feed_payload_hex':expected_feed.hex(),'vendor_feed_payload_hex':feed.hex(),
+        'normalised':payload!=expected or feed!=expected_feed}
 
 
 def ppd_information(path):
@@ -319,20 +326,17 @@ def prepare_job(png_bytes, metadata, config, directory, cancel, update):
     data = binary.read_bytes()
     if not 20 <= len(data) <= MAX_JOB or not data.startswith(bytes.fromhex("a31e1c")):
         raise PrinterError("The driver output does not match the F11 packet header observed in our earlier tests. No data was sent.")
-    controls = None
-    if actual_pdf:
-        (directory/'vendor-job.bin').write_bytes(data)
-        data,controls = actual_size_controls(data,config)
+    (directory/'vendor-job.bin').write_bytes(data)
+    data,controls = stable_f11_controls(data,config)
     data, eject = ensure_eject_feed(data)
     binary.write_bytes(data)  # Diagnostics retain the exact bytes returned for transmission.
     diagnostics = {"driver":driver,"options":options,"bytes":len(data),"eject":eject,
                    "preview_sha256":hashlib.sha256(png_bytes).hexdigest(),
                    "job_sha256":hashlib.sha256(data).hexdigest(),"header_hex":data[:64].hex(),
-                   "landscape_rotated_for_feed":metadata.get("orientation")=="landscape"}
+                   "landscape_rotated_for_feed":metadata.get("orientation")=="landscape",'controls':controls}
     if actual_pdf:
         diagnostics['geometry'] = geometry
         diagnostics['raster_sha256'] = hashlib.sha256(raster.read_bytes()).hexdigest()
-        diagnostics['controls'] = controls
     return data, diagnostics
 
 

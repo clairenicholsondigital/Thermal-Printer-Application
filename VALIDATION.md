@@ -13,17 +13,20 @@ PPD hashes are checked before using this profile. The checked print area is a
 property of this driver route, not a manufacturer claim about the physical head.
 
 An additional repeatability fault was observed: identical raw filter inputs
-sometimes produced darkness payload `03 08 08` and sometimes `03 08 0f`.
+sometimes produced darkness payload `03 08 08` and sometimes `03 08 0f`, and
+changed the final feed from 19 mm to 192 mm.
 Inspection of the binary's darkness parser found a copied string buffer without
-a terminating NUL. The actual-size adapter checks packet CRCs, media, speed and
-the requested density, and sets only the final darkness parameter to its
-requested value 8, recalculating that packet's CRC. Image packets are retained.
+a terminating NUL. The shared F11 control adapter checks packet CRCs, media, speed and
+the requested density, and sets the final darkness parameter to its
+requested value 8 and the eject feed to the app's intended 60 mm, recalculating
+those packet CRCs. Image packets are retained.
 This establishes repeatable commands; it does not prove why a physical sheet
 previously varied. Diagnostics retain both raw vendor output and exact final job.
 
 `scripts/verify-f11-actual.py` runs real PDF preparation and both official binaries
 (Pi aarch64 via QEMU) and independently decodes their RT/Huffman image rows.
-Twelve jobs cover a 100 × 50 mm rectangle, repeat preparation, changed position,
+Twenty-eight jobs cover a 100 × 50 mm rectangle, ten repeat preparations per
+architecture, changed position,
 landscape, density 1/8/15 and loose/folded media. Positions and dimensions match
 the approved native raster within two dots; repeat hashes match, as do matching
 cases across both architectures. Examples are 99.9734 × 49.9241 mm and

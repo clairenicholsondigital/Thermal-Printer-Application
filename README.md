@@ -4,6 +4,8 @@ A local PDF/image preparation and experimental Rongta F11 Bluetooth printing app
 
 **Physical printing and repeatable dimensions still need validation on the Raspberry Pi and Rongta F11.** The user has confirmed `scripts/test-print.sh` printed successfully. A4 PDFs at Actual size now use a separate path that preserves the full PDF page at 203 DPI and passes one explicitly sized raster directly to the official F11 driver. Other preparation modes retain the previous PDF/CUPS path. All modes keep fresh RFCOMM connections, 256-byte chunks with 50 ms pauses, the paper journal, cancellation and no automatic retries.
 
+All print modes validate the F11 control packets and fix varying driver darkness/eject values to the requested settings.
+
 Start with density 8 and the paper setting matching your paper. Density 1 and 15 remain available. “Data sent” does not confirm a successful physical print.
 
 ## Install once, then update in the app
