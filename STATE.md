@@ -1,3 +1,28 @@
+# Thermal Prep 1.6.0 (branch `robust-actual-size`, not released) — 9 December 2026
+
+1.6.0 makes A4 PDF Actual size robust and checkable, with no correction factor:
+- placement is "Top, long side across" by default (lossless quarter turn, 10 mm from the top),
+  with "As on the page" kept byte-identical to 1.5.0;
+- measuring scales sit beside the drawing, in empty space only;
+- the final printer bytes are read back before sending, and the print stops if they differ
+  from the preview by more than two dots;
+- a print journal (`~/.config/thermal-prep/print-journal.json`) survives restarts and is
+  included in the problem report;
+- measured scale lengths are recorded per print (tolerance 0.5 mm) and never applied as a
+  correction;
+- `/UserUnit` PDFs are refused and `/Rotate` is recorded;
+- the Fill A4 size wording allows for the driver's 95.3% fit.
+
+Picture (JPG/PNG) Actual size still uses the earlier empirical corrections; unchanged.
+No new shipped files: the 1.5.0 strict updater manifest can install it. Not published,
+not installed, not printed. Validation is in VALIDATION.md. Analysis behind it:
+/root/reports/f11-actual-size-debug-20261209/REPORT.md.
+
+Next physical step: one Actual-size print of the real PDF at the default settings. Measure
+its two scales in Check the printed size, then save a problem report.
+
+---
+
 # Rongta F11 A4 PDF Actual size — 6 December 2026
 
 Source version: 1.5.0. The currently published stable release is v1.4.3 at

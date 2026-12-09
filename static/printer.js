@@ -51,7 +51,7 @@
     check: () => ({title:'How did it come out?', text:state.task && state.task.status === 'failed' ? 'Printing stopped early.' : ''}),
     stuck: () => ({title:'Free the sheet', text:'Press the F11 feed button. Still stuck? Turn the printer off and on, then pull the sheet out gently.', button:'Paper is clear'}),
     blank: () => ({title:'Turn the paper over', text:loose() ? 'Only the shiny side prints. Put the sheet in the other way round.' : 'Only the shiny side prints. Load the pack the other way round.', button:'Paper is turned over'}),
-    distorted: () => ({title:'Printed squashed', text:pdfActual() ? 'Keep this sheet and measure its width and height. Download diagnostics from Printer before trying again.' : 'Very detailed pages can print squashed: make the page lighter or clean up the background. If prints always come out smaller, use Help → Correct the print size.', button:'Ready to try again'}),
+    distorted: () => ({title:'Printed squashed', text:pdfActual() ? 'Keep this sheet. Measure the scales printed beside the drawing and enter them under Check the printed size, then save a problem report (Help) before trying again.' : 'Very detailed pages can print squashed: make the page lighter or clean up the background. If prints always come out smaller, use Help → Correct the print size.', button:'Ready to try again'}),
     'no-response': () => ({title:'Nothing printed', text:'Check the printer is on and the paper is in, then try again.', button:'Ready to try again'}),
     visible: () => ({title:loose() ? 'Next sheet' : 'Next page', text:loose() ? 'Shiny side to the print head.' : 'Tear the page off at the fold.', button:'Ready'}),
     recovery: () => ({title:'Check the paper', text:'The last print may not have finished. Let it stop, take out the sheet and load a fresh one.', button:'Paper is ready'}),
@@ -81,6 +81,35 @@
     return phase;
   }
 
+  // After an Actual-size print: measure the printed scales. Recorded with that print; never changes settings.
+  const NAMES = {along:'Along the paper', across:'Across'};
+  function measured(rec) {
+    const last = rec.measurements && rec.measurements[rec.measurements.length - 1];
+    if (!last) return null;
+    const parts = Object.entries(last.results).map(([axis, r]) => {
+      const off = r.difference_mm;
+      return `${NAMES[axis]}: ${r.measured_mm} mm, ` + (r.within_tolerance ? `correct (within ${last.tolerance_mm} mm).`
+        : `${Math.abs(off).toFixed(1)} mm ${off < 0 ? 'short' : 'long'} (${r.percent}% of ${r.commanded_mm} mm).`);
+    });
+    const ok = Object.values(last.results).every(r => r.within_tolerance);
+    return {ok, text:parts.join(' ') + (ok ? '' : ' This is saved with this print in the problem report. Nothing has been changed.')};
+  }
+  function renderMeasure(phase) {
+    const rec = state && state.last_record, scales = rec && rec.page && rec.page.scales;
+    const show = !!(reachable && rec && rec.kind === 'print' && rec.status === 'sent' && scales && Object.keys(scales).length
+      && !['printing','check'].includes(phase) && !(state.task && state.task.status === 'running')
+      && localStorage.getItem('thermalprep.measureDone') !== rec.id);
+    $('measure').hidden = !show;
+    if (!show) return;
+    for (const axis of ['along','across']) $(`measured-${axis}-label`).hidden = !scales[axis];
+    const expected = Object.entries(scales).map(([axis, v]) => `${v.mm} mm ${axis === 'along' ? 'along the paper' : 'across'}`).join(' and ');
+    $('measure-text').textContent = `Measure each scale from its first long tick to its last. They should be ${expected}.`;
+    const verdict = measured(rec);
+    $('measure-result').textContent = verdict ? verdict.text : '';
+    $('measure-result').classList.toggle('off', !!verdict && !verdict.ok);
+    $('measure-save').disabled = pending;
+  }
+
   function render() {
     const active = running();
     const selected = config();
@@ -94,6 +123,7 @@
     for (const id of ['printer-address','printer-density','printer-device']) $(id).disabled = taskRunning;
     document.querySelectorAll('input[name=media]').forEach(el => el.disabled = taskRunning);
     const phase = state ? renderAfter() : '';
+    renderMeasure(phase);
     const ready = reachable && state && state.driver.ready;
     const task = state && state.task;
     // Transfer and status
@@ -238,6 +268,19 @@
   for (const button of document.querySelectorAll('[data-outcome]:not(#outcome-ok)'))
     button.addEventListener('click', () => { if (state && state.last_print) { choosingAgain = false; exclusive(() => post('outcome', {task_id:state.last_print.task_id, outcome:button.dataset.outcome})); } });
   $('outcome-back').addEventListener('click', () => { choosingAgain = true; render(); });
+  $('measure-save').addEventListener('click', () => {
+    const rec = state && state.last_record; if (!rec) return;
+    const values = {};
+    for (const axis of ['along','across']) {
+      const input = $(`measured-scale-${axis}`);
+      if ($(`measured-${axis}-label`).hidden || input.value === '') continue;
+      if (!input.reportValidity()) return;
+      values[axis] = Number(input.value);
+    }
+    if (!Object.keys(values).length) { showError('Enter at least one measurement from the printed scales.'); return; }
+    exclusive(async () => { await post('measurement', {task_id:rec.id, measured:values}); for (const axis of ['along','across']) $(`measured-scale-${axis}`).value = ''; });
+  });
+  $('measure-close').addEventListener('click', () => { if (state && state.last_record) localStorage.setItem('thermalprep.measureDone', state.last_record.id); render(); });
   $('paper-ready').addEventListener('click', () => { if (state && state.paper_check) { choosingAgain = false; exclusive(() => post('paper-ready', {task_id:state.paper_check.task_id, confirmed:true})); } });
   // Paper and darkness are printer settings: saved straight away (not while printing).
   function paperChanged() { documentControls(); exclusive(async () => { await post('config', config()); $('paper-status').textContent = `Set to ${PAPER[mediaValue()].name}, ${$('printer-density').selectedOptions[0].text.toLowerCase()} darkness.`; }); }

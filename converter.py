@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import warnings
+import zlib
 
 from PIL import ImageFont, ImageDraw, Image, ImageChops, ImageEnhance, ImageFilter, ImageMath, ImageOps, UnidentifiedImageError
 from reportlab.pdfgen import canvas
@@ -18,6 +19,7 @@ from reportlab.lib.utils import ImageReader
 MAX_PAGES = 100
 RENDER_SIDE = 4200
 PAPER_MM = {"a4": (210, 297), "letter": (215.9, 279.4)}
+ACTUAL_LAYOUTS = ("top", "page")
 
 
 class ConversionError(ValueError):
@@ -83,6 +85,11 @@ class Settings:
     # Measured on this printer: printed size ÷ intended size, across the print head and along the paper.
     across: float = 1.0
     along: float = 1.0
+    # A4 PDF Actual size only. "top": the drawing alone, long side across the print head,
+    # 10 mm below the top edge. "page": keep the PDF page's own positions.
+    layout: str = "top"
+    # A4 PDF Actual size only: print measuring scales beside the drawing.
+    scale_marks: bool = True
 
     @classmethod
     def parse(cls, data, pages):
@@ -99,15 +106,16 @@ class Settings:
             v = values[key]
             if type(v) not in (int, float) or not math.isfinite(v):
                 raise ConversionError(f"Invalid {key}.")
-        for key in ("crop", "coloured_lines", "sharpen", "clean_background"):
+        for key in ("crop", "coloured_lines", "sharpen", "clean_background", "scale_marks"):
             if type(values[key]) is not bool:
                 raise ConversionError(f"Invalid {key}.")
-        for key in ("paper", "orientation", "mode", "size", "position"):
+        for key in ("paper", "orientation", "mode", "size", "position", "layout"):
             if type(values[key]) is not str:
                 raise ConversionError(f"Invalid {key}.")
         enums = {"dpi": (203, 300), "paper": PAPER_MM,
                  "orientation": ("auto", "portrait", "landscape"),
-                 "rotation": (0, 90, 180, 270), "mode": ("dither", "threshold"), "size": ("fit", "actual"), "position": ("middle", "top")}
+                 "rotation": (0, 90, 180, 270), "mode": ("dither", "threshold"), "size": ("fit", "actual"), "position": ("middle", "top"),
+                 "layout": ACTUAL_LAYOUTS}
         for key, options in enums.items():
             if values[key] not in options:
                 raise ConversionError(f"Invalid {key}.")
@@ -188,6 +196,11 @@ def render_actual_pdf(source, page, directory):
         if not match:
             raise ConversionError('The PDF page dimensions could not be read. Export an A4 PDF and open it again.')
         boxes[name] = tuple(map(float,match.groups()))
+    unit = pdf_user_unit(source)
+    if unit is not None and abs(unit-1) > 1e-6:
+        raise ConversionError(f'This PDF sets a custom unit size (UserUnit {unit:g}), so its real size is unclear. '
+                              'Export it again as a standard A4 PDF. It has not been printed or shrunk.')
+    rotation = re.search(r'^(?:Page\s+\d+\s+)?rot:\s+(-?\d+)',info,re.M)
     media = boxes['MediaBox']
     mm = sorted(((media[2]-media[0])*25.4/72,(media[3]-media[1])*25.4/72))
     if any(abs(a-b)>0.2 for a,b in zip(mm,(210,297))):
@@ -204,7 +217,169 @@ def render_actual_pdf(source, page, directory):
         raise ConversionError('The PDF page does not render at A4 dimensions. Export a standard A4 PDF and open it again.')
     result.info['a4_pdf_actual'] = True
     result.info['dpi'] = (203,203)
+    result.info['pdf_rotate'] = int(rotation[1]) % 360 if rotation else 0
     return result
+
+
+def pdf_user_unit(source):
+    """The largest /UserUnit a PDF declares, or None. Poppler ignores UserUnit entirely, so an
+    A4-sized page with UserUnit 2 would otherwise pass as A4 while meaning a page twice as big.
+    Searches plain objects and Flate-compressed object streams; no PDF library is needed."""
+    data = Path(source).read_bytes()
+    chunks = [data]
+    for match in re.finditer(rb'stream\r?\n',data):
+        start = match.end(); end = data.find(b'endstream',start)
+        if end < 0:
+            break
+        try:
+            chunks.append(zlib.decompressobj().decompress(data[start:end],16*1024*1024))
+        except zlib.error:
+            pass
+    values = [float(v) for chunk in chunks for v in re.findall(rb'/UserUnit\s+([0-9]*\.?[0-9]+)',chunk)]
+    return max(values,key=lambda v:abs(v-1)) if values else None
+
+
+# ── A4 PDF Actual size: placement and measuring scales ─────────────────────────────────────
+# Everything below works in whole printer dots in the paper-feed frame (x across the print head,
+# y along the paper, row 0 at the edge that prints first). Moves are crops, pastes and quarter
+# turns: nothing is resampled, so the drawing keeps exactly the dots the PDF rendered to.
+def mm_dots(mm):
+    return round(mm*203/25.4)
+
+
+ACTUAL_TOP_MM = 10          # the drawing's top edge, from the top of the sheet (printed fine before)
+ACTUAL_SIDE_MM = 4          # keep clear of the extreme ends of the print head
+SCALE_GAP_MM = 3            # clear space between the drawing and a scale
+SCALE_LONGEST_MM, SCALE_SHORTEST_MM = 100, 20
+SCALE_LINE = 2              # dots, about 0.25 mm
+SCALE_TICK = {'end':mm_dots(4),'cm':mm_dots(3),'half':mm_dots(1.5)}
+GLYPH_SCALE = 3             # 5 x 7 glyphs drawn 3x: about 1.9 x 2.6 mm on paper
+GLYPHS = {'0':'01110100011001110101110011000101110','1':'00100011000010000100001000010001110',
+    '2':'01110100010000100010001000100011111','3':'11111000100010000010000011000101110',
+    '4':'00010001100101010010111110001000010','5':'11111100001111000001000011000101110',
+    '6':'00110010001000011110100011000101110','7':'11111000010001000100010000100001000',
+    '8':'01110100011000101110100011000101110','9':'01110100011000101111000010001001100',
+    'm':'00000000001101010101101011010110101',' ':'0'*35}
+
+
+def text_size(text):
+    return (len(text)*6-1)*GLYPH_SCALE, 7*GLYPH_SCALE
+
+
+def draw_text(draw, xy, text):
+    """A fixed bitmap font, so labels are identical on every Pi and Pillow version."""
+    x0,y0 = xy
+    for n,char in enumerate(text):
+        for i,bit in enumerate(GLYPHS[char]):
+            if bit == '1':
+                x = x0+(n*6+i%5)*GLYPH_SCALE; y = y0+(i//5)*GLYPH_SCALE
+                draw.rectangle((x,y,x+GLYPH_SCALE-1,y+GLYPH_SCALE-1),fill=0)
+
+
+def scale_block(length_mm, direction):
+    """Size of a scale's footprint: (across, along) dots for its direction."""
+    span = mm_dots(length_mm)+SCALE_LINE
+    depth = SCALE_TICK['end']+mm_dots(1)+text_size(f'{length_mm} mm')[1 if direction == 'across' else 0]
+    return (depth, span) if direction == 'along' else (span, depth)
+
+
+def draw_scale(image, origin, length_mm, direction):
+    """One straight scale with ticks every 5 mm and long end ticks exactly length_mm apart.
+    Returns what was drawn: the end-tick centres are `dots` apart (round(mm x 203 / 25.4))."""
+    draw = ImageDraw.Draw(image)
+    x0,y0 = origin; dots = mm_dots(length_mm)
+    if direction == 'along':
+        draw.rectangle((x0,y0,x0+SCALE_LINE-1,y0+dots+SCALE_LINE-1),fill=0)
+        for k in range(0,length_mm+1,5):
+            kind = 'end' if k in (0,length_mm) else 'cm' if k % 10 == 0 else 'half'
+            y = y0+mm_dots(k)
+            draw.rectangle((x0,y,x0+SCALE_TICK[kind]-1,y+SCALE_LINE-1),fill=0)
+        label_x = x0+SCALE_TICK['end']+mm_dots(1)
+        draw_text(draw,(label_x,y0),'0')
+        draw_text(draw,(label_x,y0+dots+SCALE_LINE-text_size('0')[1]),f'{length_mm} mm')
+    else:
+        draw.rectangle((x0,y0,x0+dots+SCALE_LINE-1,y0+SCALE_LINE-1),fill=0)
+        for k in range(0,length_mm+1,5):
+            kind = 'end' if k in (0,length_mm) else 'cm' if k % 10 == 0 else 'half'
+            x = x0+mm_dots(k)
+            draw.rectangle((x,y0,x+SCALE_LINE-1,y0+SCALE_TICK[kind]-1),fill=0)
+        label_y = y0+SCALE_TICK['end']+mm_dots(1)
+        draw_text(draw,(x0,label_y),'0')
+        draw_text(draw,(x0+dots+SCALE_LINE-text_size(f'{length_mm} mm')[0],label_y),f'{length_mm} mm')
+    w,h = scale_block(length_mm,direction)
+    return {'mm':length_mm,'dots':dots,'nominal_mm_at_203dpi':round(dots*25.4/203,2),
+            'box_dots':[x0,y0,x0+w,y0+h],'direction':direction}
+
+
+def free(image, box, gap):
+    """True when box (plus gap) is inside the safe print area and holds no ink."""
+    from printer_driver import F11Actual
+    side = mm_dots(ACTUAL_SIDE_MM)
+    left,top,right,bottom = F11Actual.PRINTABLE_BOX
+    x0,y0,x1,y1 = box
+    if x0 < left+side or x1 > right-side or y0 < top or y1 > bottom:
+        return False
+    region = image.crop((max(0,x0-gap),max(0,y0-gap),min(image.width,x1+gap),min(image.height,y1+gap)))
+    return ImageOps.invert(region.convert('L')).getbbox() is None
+
+
+def scale_lengths(extent_dots):
+    """Longest first: up to 100 mm, preferring at least 50 mm, in whole centimetres."""
+    preferred = max(50,min(SCALE_LONGEST_MM,int(extent_dots*25.4/203)//10*10))
+    return list(range(preferred,SCALE_SHORTEST_MM-1,-10))
+
+
+def place_scales(image, drawing):
+    """Put an along-the-paper scale beside the drawing and an across-the-head scale below it
+    (or the other side), only in empty space. Returns ({direction: scale}, warnings)."""
+    gap = mm_dots(SCALE_GAP_MM)
+    x0,y0,x1,y1 = drawing
+    placed, missing = {}, []
+    for direction in ('along','across'):
+        done = None
+        for length in scale_lengths(y1-y0 if direction == 'along' else x1-x0):
+            w,h = scale_block(length,direction)
+            candidates = ([(x1+gap,y0),(x0-gap-w,y0)] if direction == 'along'
+                          else [(x0,y1+gap),(x0,y0-gap-h),(x1-w,y1+gap)])
+            for cx,cy in candidates:
+                if free(image,(cx,cy,cx+w,cy+h),gap):
+                    done = draw_scale(image,(cx,cy),length,direction)
+                    break
+            if done:
+                break
+        if done:
+            placed[direction] = done
+        else:
+            missing.append('along the paper' if direction == 'along' else 'across the print head')
+    warnings = ([f'There was no empty space beside the drawing for the measuring scale {" or ".join(missing)}. '
+                 'Measure the drawing itself instead.'] if missing else [])
+    return placed, warnings
+
+
+def top_layout(feed, box):
+    """The drawing alone, long side across the print head where it fits, 10 mm from the top.
+    Across the head, dots are fixed by the print head itself; along the paper, length depends
+    on the paper moving exactly one dot per row. Short, early runs along the paper are best."""
+    from printer_driver import F11Actual
+    drawing = feed.crop(box)
+    left,top,right,bottom = F11Actual.PRINTABLE_BOX
+    side, gap = mm_dots(ACTUAL_SIDE_MM), mm_dots(SCALE_GAP_MM)
+    width = right-left-2*side
+    room = scale_block(SCALE_SHORTEST_MM,'along')[0]+gap   # leave space for the along scale
+    turned = drawing.transpose(Image.Transpose.ROTATE_270)  # a landscape page reads upright again
+    options = [(drawing,False),(turned,True)]
+    options.sort(key=lambda o:o[0].width < o[0].height)     # long side across first
+    y = max(top,mm_dots(ACTUAL_TOP_MM))
+    for candidate,is_turned in options:
+        if candidate.width <= width and y+candidate.height <= bottom:
+            spare = width-candidate.width
+            # Centre the drawing plus a scale column when there is room; otherwise just centre it.
+            x = left+side+((spare-room)//2 if spare >= room else spare//2)
+            page = Image.new('1',feed.size,1)
+            page.paste(candidate,(x,y))
+            return page,is_turned,(x,y,x+candidate.width,y+candidate.height)
+    raise ConversionError('This drawing is too big for the F11 print area at actual size, either way round. '
+                          'It has not been shrunk. Choose Fill A4 to print it smaller.')
 
 
 def prepare_actual_pdf(original, settings):
@@ -215,31 +390,56 @@ def prepare_actual_pdf(original, settings):
     landscape = original.width > original.height
     grey = tone_image(original,settings)
     mono = monochrome(grey,settings)
-    feed = mono.transpose(Image.Transpose.ROTATE_90) if landscape else mono
-    try:
-        F11Actual.check_printable(feed)
-    except PrinterError as exc:
-        raise ConversionError(str(exc)) from exc
-    # Poppler rounds the outer page edge up; pad/crop only blank edge pixels.
+    # Poppler rounds the outer page edge up; pad/crop only blank edge pixels, in the page's own frame.
     size = F11Actual.PAGE_SIZE[::-1] if landscape else F11Actual.PAGE_SIZE
     page = Image.new('1',size,1)
     page.paste(mono,(0,0))
-    box = F11Actual.ink_box(page)
-    black = page.convert('L').histogram()[0]
-    coverage = 100*black/(page.width*page.height)
-    warnings = []
+    # The paper-feed frame: a landscape page turns a quarter turn, its right-hand edge printing first.
+    feed = page.transpose(Image.Transpose.ROTATE_90) if landscape else page
+    source_box = F11Actual.ink_box(feed)
+    layout = settings.layout if source_box else 'page'
+    warnings, turned, drawing = [], False, source_box
+    if layout == 'top':
+        feed,turned,drawing = top_layout(feed,source_box)
+    else:
+        try:
+            F11Actual.check_printable(feed)
+        except PrinterError as exc:
+            raise ConversionError(str(exc)) from exc
+    scales = {}
+    if settings.scale_marks and drawing:
+        scales,scale_warnings = place_scales(feed,drawing)
+        warnings += scale_warnings
+    try:
+        F11Actual.check_printable(feed)
+    except PrinterError as exc:   # cannot happen with the placement above; never print it if it does
+        raise ConversionError(str(exc)) from exc
+    # Show the page as it will print. Keep-on-page landscape pages stay landscape as before.
+    keep_landscape = landscape and layout == 'page'
+    out = feed.transpose(Image.Transpose.ROTATE_270) if keep_landscape else feed
+    black = out.convert('L').histogram()[0]
+    coverage = 100*black/(out.width*out.height)
     if not black:
         warnings.append('The output has no black pixels. Check the original PDF and darkness.')
     elif coverage < 0.05:
         warnings.append('Very little of this page will print. Zoom in and check that the details are still present.')
     if coverage > 45:
         warnings.append('This page has heavy black coverage. Check that shaded components have not merged together.')
-    return page, {'width':page.width,'height':page.height,'dpi':203,
-        'paper_mm':[297,210] if landscape else [210,297],
-        'orientation':'landscape' if landscape else 'portrait',
+    to_mm = lambda dots: round(dots*25.4/203,2)
+    drawing_info = None if drawing is None else {
+        'box_dots':list(drawing),'dots':[drawing[2]-drawing[0],drawing[3]-drawing[1]],
+        'mm_at_203dpi':[to_mm(drawing[2]-drawing[0]),to_mm(drawing[3]-drawing[1])],
+        'axes':['across the print head','along the paper'],'turned':turned,
+        'top_mm':to_mm(drawing[1])}
+    content = None if drawing is None else ([round(v,1) for v in drawing_info['mm_at_203dpi']][::-1]
+                                            if keep_landscape else [round(v,1) for v in drawing_info['mm_at_203dpi']])
+    return out, {'width':out.width,'height':out.height,'dpi':203,
+        'paper_mm':[297,210] if keep_landscape else [210,297],
+        'orientation':'landscape' if keep_landscape else 'portrait',
         'actual_size':True,'correction':[1,1],'size_contract':F11Actual.CONTRACT,
-        'preserve_pdf_positions':True,'content_mm':None if box is None else
-            [round((box[2]-box[0])*25.4/203,1),round((box[3]-box[1])*25.4/203,1)],
+        'layout':layout,'preserve_pdf_positions':layout == 'page',
+        'pdf_landscape':landscape,'pdf_rotate':original.info.get('pdf_rotate',0),
+        'drawing':drawing_info,'scales':scales,'content_mm':content,
         'black_pixels':black,'coverage':round(coverage,3),'warnings':warnings,
         'settings':asdict(replace(settings,across=1,along=1,crop=False,rotation=0))}
 

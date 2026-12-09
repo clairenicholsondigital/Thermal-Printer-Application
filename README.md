@@ -1,4 +1,4 @@
-# Thermal Prep 1.5.0
+# Thermal Prep 1.6.0
 
 A local PDF/image preparation and experimental Rongta F11 Bluetooth printing app for a Raspberry Pi 5 running **Raspberry Pi OS 64-bit with a desktop**. Upload a PDF, JPG or PNG, inspect the automatically prepared preview, connect the F11, then print one page. PNG and PDF downloads remain available.
 
@@ -190,7 +190,19 @@ Sources accompanying the supplied research: [Rongta F11 support](https://rongtag
 python3 -m unittest discover -s tests -v
 ```
 
-## Actual size for A4 PDFs (1.5.0)
+## Actual size for A4 PDFs: checked, placed and measured (1.6.0)
+
+Open your A4 PDF, choose **Adjust → Actual size**, then **Print**. Nothing is ever scaled: there is no correction factor.
+
+- **Place it on the sheet** has two choices. **Top, long side across** (the default) prints the drawing on its own, 10 mm from the top, with its long side across the print head. It is turned a quarter turn if needed, which is a lossless move and never a resize. Across the head, dot spacing is fixed by the print head. Along the paper, length depends on the paper moving exactly one dot per row, so the most accurate dimension goes across and the run along the paper stays short and early on the sheet. **As on the page** keeps the PDF's own positions exactly as 1.5.0 did, byte for byte.
+- **Print measuring scales beside it** (on by default) adds one scale along the paper next to the drawing's own rows and one across the head. Each has long end ticks exactly *N* mm apart (rounded to whole dots at 203 dpi) and 5 mm ticks between. Scales go only into empty space; if there is no room, the app says so.
+- The screen shows the size the printer is **told** to print, for example "51.4 mm across × 31.5 mm along the paper". It does not say "prints at" until the sheet is measured.
+- Before anything is sent, the app reads its own final printer bytes back. It decodes every row, checks the row sequence and widths, and stops if the drawing's position or size in those bytes differs from the approved preview by more than two dots.
+- After printing, **Check the printed size** asks for the two scale measurements. They are recorded with that print, compared with what was commanded (tolerance 0.5 mm), and never turned into an automatic correction.
+- Every check and print is kept in `~/.config/thermal-prep/print-journal.json`: the last 30, which survive restarts and updates. Each record holds the hashes, settings, commanded geometry, transfer record, result and measurements. A check never replaces a print's record. **Save a problem report** includes the journal.
+- PDFs that declare a custom unit size (`/UserUnit`), which Poppler silently ignores, are refused. Page rotation (`/Rotate`) is recorded.
+
+### Earlier notes (1.5.0)
 
 Open your A4 PDF, choose **Adjust → Actual size**, then **Print**. A 100 × 50 mm rectangle stays at its original physical scale and page position. The whole PDF page is retained; the app does not crop around the drawing, centre it, add a new border or shrink it to fit. Landscape pages and PDF rotation are supported.
 
@@ -204,7 +216,7 @@ The source PDF supplies the physical dimensions; there is no need to tell the ap
 
 ## Pictures, Fill A4 and existing size corrections
 
-**Fill A4** remains the default and can enlarge or reduce artwork. JPG/PNG Actual size retains the earlier picture preparation behaviour: source image DPI, trimming, placement and saved per-axis corrections. Images without DPI still use the explicitly reported 96 DPI assumption. These picture modes are separate from the new A4 PDF path.
+**Fill A4** remains the default and can enlarge or reduce artwork. The size shown for Fill A4 now allows for the F11 driver's own fit (about 95.3%). JPG/PNG Actual size retains the earlier picture preparation behaviour: source image DPI, trimming, placement and saved per-axis corrections. Images without DPI still use the explicitly reported 96 DPI assumption. These picture modes are separate from the new A4 PDF path.
 
 Existing correction preferences remain on the Pi, but an A4 PDF at Actual size does not use them. The old standard values (across 0.9529, along 0.88) were empirical starting values, not verified universal F11 physical constants. Picture preparation waits for size preferences to load; a load failure is shown instead of silently using a different scale. The correction panel is hidden for A4 PDFs at Actual size.
 

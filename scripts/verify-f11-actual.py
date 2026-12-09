@@ -108,7 +108,7 @@ def main():
             source=folder/'source.pdf';pdf=canvas.Canvas(str(source),pagesize=paper,invariant=1)
             pdf.rect(x*mm,y*mm,100*mm,50*mm,fill=1,stroke=0);pdf.showPage();pdf.save()
             original=converter.render_actual_pdf(source,1,folder)
-            settings=converter.Settings(size='actual',mode='threshold',sharpen=False,across=0.9,along=0.8)
+            settings=converter.Settings(size='actual',mode='threshold',sharpen=False,across=0.9,along=0.8,layout='page',scale_marks=False)
             meta=converter.export_result(original,settings,folder)
             png=(folder/'thermal.png').read_bytes()
             approved=Image.open(io.BytesIO(png))

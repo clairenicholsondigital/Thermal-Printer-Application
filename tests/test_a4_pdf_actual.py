@@ -36,7 +36,8 @@ class A4PDFTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.settings = converter.Settings(size='actual',mode='threshold',sharpen=False)
+        # These tests cover the keep-on-page layout; test_actual_robust.py covers the default top layout.
+        self.settings = converter.Settings(size='actual',mode='threshold',sharpen=False,layout='page',scale_marks=False)
 
     def render(self, data, page=1):
         source = self.root/'source.pdf'
@@ -139,7 +140,7 @@ class A4HTTPTests(unittest.TestCase):
     def test_api_rejects_edge_ink_and_does_not_return_printable_result(self):
         _,_,body=self.request('POST','/api/upload',a4_pdf(x=130),self.headers)
         job=json.loads(body)
-        status,_,body=self.request('POST','/api/convert',json.dumps({'id':job['id'],'settings':{'size':'actual'}}),self.headers)
+        status,_,body=self.request('POST','/api/convert',json.dumps({'id':job['id'],'settings':{'size':'actual','layout':'page'}}),self.headers)
         self.assertEqual(status,400,body)
         self.assertIn('has not been shrunk',json.loads(body)['error'])
 
