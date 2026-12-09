@@ -181,6 +181,129 @@ def stable_f11_controls(data, config):
         'normalised':payload!=expected or feed!=expected_feed}
 
 
+class F11Job:
+    """Read back the exact bytes that will be sent, independently of the vendor filter.
+
+    Packet framing and CRCs come from `packets`. Command 14 carries the Huffman tree as
+    preorder + inorder node lists; each command 13 packet is one raster row:
+    sequence, inner length, mode 17, row stride, four zero bytes, padding bits, code bits.
+    Every row is a whole packet; there is no page-length or scaling command, so the
+    printed length along the paper is (rows x the printer's physical feed per row).
+    """
+    DPI = 203
+
+    @staticmethod
+    def tree(data):
+        count = len(data)//4
+        if count < 1 or len(data) % 4:
+            raise ValueError('invalid Huffman table')
+        pre = struct.unpack('<'+'H'*count,data[:count*2])
+        mid = struct.unpack('<'+'H'*count,data[count*2:])
+        # Iterative rebuild (no recursion limit): node -> (left, right); leaves are ints < 256.
+        children = {}
+        stack = [(0,count,0,count,None,None)]
+        root = None
+        while stack:
+            p0,p1,m0,m1,parent,side = stack.pop()
+            value = pre[p0]
+            if p1-p0 == 1:
+                if value > 255:
+                    raise ValueError('invalid Huffman leaf')
+                node = ('leaf',value)
+            else:
+                cut = mid.index(value,m0,m1)
+                left = cut-m0
+                node = ('node',value)
+                children[node] = [None,None]
+                stack.append((p0+1,p0+1+left,m0,cut,node,0))
+                stack.append((p0+1+left,p1,cut+1,m1,node,1))
+            if parent is None:
+                root = node
+            else:
+                children[parent][side] = node
+        return root,children
+
+    @classmethod
+    def decode(cls,data):
+        """Return every row as (sequence, stride, bytes) and the control packets."""
+        try:
+            found = packets(data)
+        except ValueError as exc:
+            raise PrinterError('The prepared printer data could not be read back. No data was sent.') from exc
+        rows, controls, table, root = [], [], {}, None
+        for start,end,command,payload in found:
+            if command == 14:
+                root,children = cls.tree(payload)
+                table = {}
+            elif command == 13:
+                if root is None or len(payload) < 12:
+                    raise PrinterError('The prepared printer data has an image row without its code table. No data was sent.')
+                seq,inner,mode,stride = struct.unpack_from('<HHBH',payload)
+                if inner != len(payload)-4 or mode != 17 or payload[7:11] != bytes(4) or not stride:
+                    raise PrinterError('The prepared printer data has an unexpected image row. No data was sent.')
+                bits, padding = payload[12:], payload[11]
+                if padding > 7:   # the vendor's first packet is empty: padding but no code bits
+                    raise PrinterError('The prepared printer data has an unexpected image row. No data was sent.')
+                out, node = bytearray(), root
+                for index,byte in enumerate(bits):
+                    usable = 8-padding if index == len(bits)-1 else 8
+                    key = (node,byte,usable)
+                    step = table.get(key)
+                    if step is None:
+                        produced, current = bytearray(), node
+                        for bit in range(usable):
+                            current = children[current][(byte >> (7-bit)) & 1]
+                            if current[0] == 'leaf':
+                                produced.append(current[1]); current = root
+                        step = table[key] = (bytes(produced),current)
+                    out += step[0]; node = step[1]
+                if node != root:
+                    raise PrinterError('The prepared printer data ends part-way through an image code. No data was sent.')
+                rows.append((seq,stride,bytes(out),end-start))
+            else:
+                controls.append((command,payload))
+        return rows,controls
+
+    @classmethod
+    def geometry(cls,data):
+        """Ink extent commanded by the final job, in head dots (x) and paper rows (y)."""
+        rows,controls = cls.decode(data)
+        if not rows:
+            raise PrinterError('The prepared printer data has no image rows. No data was sent.')
+        sequences = [r[0] for r in rows]
+        if sequences != list(range(len(rows))):
+            raise PrinterError('The prepared printer data has missing or repeated image rows. No data was sent.')
+        stride = max(r[1] for r in rows)
+        if any(r[1] != stride for r in rows):
+            raise PrinterError('The prepared printer data changes row width. No data was sent.')
+        # The pinned vendor filter sends an empty first packet and a first coded row a few bytes
+        # short (content dependent, sometimes with a few stray bits at its left end). That is
+        # inside its blank lead rows, above the printable area. Short rows anywhere else, or
+        # over-long rows, are not accepted. Short rows are reported and excluded from geometry.
+        short = [[r[0],len(r[2]),sum(bin(b).count('1') for b in r[2])] for r in rows if len(r[2]) != stride]
+        if any(len(r[2]) > stride for r in rows) or any(seq >= F11Actual.TOP for seq,_,_ in short):
+            raise PrinterError('The prepared printer data has an incomplete image row. No data was sent.')
+        left = top = None; right = bottom = -1
+        for seq,_,line,_ in rows:
+            if len(line) != stride or not any(line):
+                continue
+            first = next(i for i,b in enumerate(line) if b)
+            last = len(line)-1-next(i for i,b in enumerate(reversed(line)) if b)
+            x0 = first*8 + (8-line[first].bit_length())   # MSB is the leftmost dot
+            x1 = last*8 + 8 - ((line[last] & -line[last]).bit_length()-1)
+            left = x0 if left is None else min(left,x0); right = max(right,x1)
+            top = seq if top is None else top; bottom = seq+1
+        box = None if left is None else [left,top,right,bottom]
+        to_mm = lambda dots: round(dots*25.4/cls.DPI,2)
+        return {'head_dots':stride*8,'rows':len(rows),'ink_box_dots':box,
+                'ink_dots':None if box is None else [box[2]-box[0],box[3]-box[1]],
+                'nominal_mm_at_203dpi':None if box is None else [to_mm(box[2]-box[0]),to_mm(box[3]-box[1])],
+                'axes':['across the print head','along the paper'],
+                'incomplete_lead_rows':short,
+                'image_bytes':sum(r[3] for r in rows),
+                'controls':[[c,p.hex()] for c,p in controls if c != 14]}
+
+
 def ppd_information(path):
     path = Path(path)
     if not path.is_file() or path.stat().st_size > 1024 * 1024:
@@ -300,6 +423,7 @@ def prepare_job(png_bytes, metadata, config, directory, cancel, update):
     with Image.open(io.BytesIO(png_bytes)) as image:
         if image.width > image.height:
             image = image.transpose(Image.Transpose.ROTATE_90)
+        approved_box = F11Actual.ink_box(image)
         if actual_pdf:
             image = F11Actual.driver_raster(image)
             F11Actual.write_raster(image,raster,cancel)
@@ -337,7 +461,39 @@ def prepare_job(png_bytes, metadata, config, directory, cancel, update):
     if actual_pdf:
         diagnostics['geometry'] = geometry
         diagnostics['raster_sha256'] = hashlib.sha256(raster.read_bytes()).hexdigest()
+    diagnostics['commanded'] = commanded_geometry(data, approved_box, actual_pdf)
     return data, diagnostics
+
+
+COMMAND_TOLERANCE_DOTS = 2
+
+
+def commanded_geometry(data, approved_box, actual_pdf):
+    """What the final bytes tell the printer to print, read back from those bytes.
+
+    At Actual size the read-back ink must match the approved preview within two dots on
+    every edge, or nothing is sent. Other modes are fitted by the driver, so the result is
+    recorded for the problem report but does not block printing.
+    """
+    try:
+        found = F11Job.geometry(data)
+    except PrinterError as exc:
+        if actual_pdf:
+            raise
+        return {'error':str(exc)}
+    found['tolerance_dots'] = COMMAND_TOLERANCE_DOTS
+    found['approved_box_dots'] = list(approved_box) if approved_box else None
+    box = found['ink_box_dots']
+    if approved_box is None or box is None:
+        found['matches_preview'] = approved_box is None and box is None
+    else:
+        found['edge_differences_dots'] = [b-a for a,b in zip(approved_box,box)]
+        found['matches_preview'] = all(abs(d) <= COMMAND_TOLERANCE_DOTS for d in found['edge_differences_dots'])
+    if actual_pdf and not found['matches_preview']:
+        raise PrinterError('The printer data does not match the approved actual-size preview '
+                           f'(read back {box}, expected {list(approved_box) if approved_box else None} dots). '
+                           'Nothing was sent. Save a problem report.')
+    return found
 
 
 def render_prepared_pdf(pdf_bytes, directory, cancel, update):

@@ -24,6 +24,8 @@ const server = spawn(python, ['app.py', '--port', String(port)], {cwd:ROOT, env:
 await new Promise((resolve, reject) => { server.stdout.on('data', d => { if (String(d).includes('Thermal Prep:')) resolve(); }); server.on('exit', code => reject(new Error('server exited ' + code))); setTimeout(() => reject(new Error('server did not start')), 15000); });
 const BASE = `http://127.0.0.1:${port}`;
 let checks = 0;
+const ACTUAL_TOP = /^Actual size: [\d.]+ mm across × [\d.]+ mm along the paper, long side across(?: \(turned a quarter turn\))?, 10 mm from the top\. Measuring scales: 50 mm along the paper, 50 mm across\.$/;
+const SCALES = {along:{mm:50, dots:400, nominal_mm_at_203dpi:50.04}, across:{mm:50, dots:400, nominal_mm_at_203dpi:50.04}};
 const ok = (value, text) => { assert(value, text); checks++; };
 const eq = (a, b, text) => { assert.deepEqual(a, b, text); checks++; };
 
@@ -32,7 +34,7 @@ function printer() {
   const s = {config:{address:'E2:BF:FB:66:30:50', channel:1, media:101, density:8, print_mode:5, chunk_size:256, pause_ms:50},
     task:null, driver:{ready:true, message:'Rongta F11 driver installed.'}, discovery:{adapters:[], devices:[{name:'F11', address:'E2:BF:FB:66:30:50', paired:true, trusted:true}]},
     bluetooth_error:null, connection:{connected:false, address:null, channel:null, last_error:null}, prompt:null, pairing_display:null,
-    last_print:null, paper_check:null, config_warning:null, readiness:null};
+    last_print:null, paper_check:null, config_warning:null, readiness:null, last_record:null, journal_error:null};
   const log = [];
   let n = 0;
   // Changes made by the test are numbered; a status reply records the newest change it includes.
@@ -57,6 +59,23 @@ function printer() {
         if (body.outcome !== 'visible') s.paper_check = {status:'uncertain', task_id:s.paper_check ? s.paper_check.task_id : s.last_print.task_id};
         s.last_print.outcome = body.outcome; return {json:{ok:true}};
       }
+      if (pathname === '/api/printer/measurement') {
+        const rec = s.last_record;
+        if (active) return fail('Measure the sheet after printing has stopped.');
+        if (!rec || body.task_id !== rec.id || rec.kind !== 'print') return fail('That print is no longer in the print history.');
+        const results = {};
+        for (const [axis, value] of Object.entries(body.measured || {})) {
+          const scale = rec.page.scales[axis];
+          if (!scale) return fail('That print has no measuring scale in this direction.');
+          if (typeof value !== 'number' || value < 1 || value > 300) return fail('Enter each measurement in millimetres, between 1 and 300.');
+          const difference = Math.round((value - scale.nominal_mm_at_203dpi) * 100) / 100;
+          results[axis] = {measured_mm:value, commanded_mm:scale.nominal_mm_at_203dpi, scale_mm:scale.mm, dots:scale.dots, difference_mm:difference,
+            percent:Math.round(10000 * value / scale.nominal_mm_at_203dpi) / 100, within_tolerance:Math.abs(difference) <= 0.5};
+        }
+        if (!Object.keys(results).length) return fail('Enter the measured length of the scale along the paper, across, or both.');
+        rec.measurements = [...(rec.measurements || []), {at:Date.now() / 1000, tolerance_mm:0.5, results}];
+        return {json:rec};
+      }
       if (pathname === '/api/printer/action') {
         if (active) return fail('A printer operation is already running. It will not be started twice.');
         if (['print','test'].includes(body.action)) {
@@ -73,6 +92,8 @@ function printer() {
     sending(sent, total) { Object.assign(s.task, {message:`Sending printer data: ${sent} of ${total} bytes.`, sent, total}); },
     waitingForPage() { Object.assign(s.task, {message:'All data sent. Waiting for the printer to finish the page and feed it out. Do not switch it off.', sent:s.task.total}); },
     finishPrint() { s.paper_check = {status:'check', task_id:s.task.id}; s.last_print = {task_id:s.task.id, kind:s.task.kind, outcome:'unconfirmed'}; Object.assign(s.task, {status:'sent', message:'Data sent. Check the paper and record the result below; the printer has not confirmed a successful print.'}); },
+    // The real service keeps a journal entry per print; Actual-size PDFs carry their measuring scales.
+    journal(scales) { s.last_record = {id:s.last_print.task_id, kind:'print', status:'sent', page:{scales}, measurements:[]}; },
     finish(message='Printer setup refreshed.') { Object.assign(s.task, {status:'done', message}); },
   };
 }
@@ -151,12 +172,29 @@ try {
   await failed.page.locator('#adjust').evaluate(el=>el.open=true);
   await applied(failed.page,failed.converts,()=>failed.page.locator('label.look').filter({has:failed.page.locator('input[name=size][value=actual]')}).click());
   eq([failed.converts[0].settings.across,failed.converts[0].settings.along],[1,1],'PDF actual size is independent of saved corrections');
-  eq(await failed.page.locator('#size-note').textContent(),'Actual size: A4 page, original scale and positions.');
+  ok(ACTUAL_TOP.test(await failed.page.locator('#size-note').textContent()),'actual size says what it commands');
+  eq([failed.converts.at(-1).settings.layout,failed.converts.at(-1).settings.scale_marks],['top',true],'top layout and scales by default');
   await Promise.all([failed.page.waitForResponse(r=>r.url().endsWith('/api/printer/action')),failed.page.locator('#print-page').click()]);
-  failed.p.finishPrint();await settle(failed.page);
+  failed.p.finishPrint();failed.p.journal(SCALES);await settle(failed.page);
+  ok(await failed.page.locator('#measure').isHidden(),'measuring waits until the print has an answer');
   await failed.page.locator('#outcome-squashed').click();
   await failed.page.waitForFunction(()=>document.getElementById('outcome-title').textContent==='Printed squashed');
-  ok((await failed.page.locator('#recovery').textContent()).includes('Download diagnostics from Printer'),'PDF print guidance preserves the PDF scale');
+  ok((await failed.page.locator('#recovery').textContent()).includes('Measure the scales printed beside the drawing'),'PDF print guidance points to the scales');
+  // Measure the printed scales: recorded against this print, nothing else changes.
+  await failed.page.locator('#measure').waitFor({state:'visible'});
+  eq(await failed.page.locator('#measure-text').textContent(),'Measure each scale from its first long tick to its last. They should be 50 mm along the paper and 50 mm across.');
+  ok(await failed.page.evaluate(()=>{const r=document.getElementById('recovery').getBoundingClientRect(),m=document.getElementById('measure').getBoundingClientRect();return r.bottom<=m.top;}),'the paper step comes before measuring');
+  ok(await failed.page.evaluate(()=>Math.abs(document.getElementById('measured-scale-along').getBoundingClientRect().top-document.getElementById('measured-scale-across').getBoundingClientRect().top)<1),'measurement inputs line up');
+  await failed.page.locator('#measured-scale-along').fill('46');await failed.page.locator('#measured-scale-across').fill('50');
+  await Promise.all([failed.page.waitForResponse(r=>r.url().endsWith('/api/printer/measurement')),failed.page.locator('#measure-save').click()]);
+  await failed.page.waitForFunction(()=>document.getElementById('measure-result').textContent.includes('short'));
+  const verdict = await failed.page.locator('#measure-result').textContent();
+  ok(verdict.startsWith('Along the paper: 46 mm, 4.0 mm short (91.93% of 50.04 mm). Across: 50 mm, correct (within 0.5 mm).'),verdict);
+  ok(await failed.page.locator('#measure-result').evaluate(el=>el.classList.contains('off')));
+  eq(failed.p.log.filter(e=>e.path==='/api/printer/measurement').at(-1).body,{task_id:failed.p.s.last_record.id,measured:{along:46,across:50}});
+  await layout(failed.page,'measure',390);
+  await failed.page.locator('#measure-close').click();
+  ok(await failed.page.locator('#measure').isHidden(),'Done puts the measuring card away');
   ok(!(await failed.page.locator('#recovery').textContent()).includes('Correct the print size'));
   await failed.context.close();
   for (const size of [{width:360, height:800, touch:true}, {width:390, height:844, touch:true}, {width:480, height:800, touch:true}, {width:800, height:480, touch:true}, {width:1024, height:600, touch:true}, {width:1280, height:800, touch:false}, {width:1440, height:900, touch:false}, {width:1920, height:1080, touch:false}]
@@ -247,15 +285,22 @@ try {
     ok((await page.locator('#size-note').textContent()).startsWith('Fills the page: prints'));
     await page.locator('#adjust').evaluate(el => el.open = true);
     eq((await applied(page, converts, () => page.locator('.sizes').first().locator('.look').nth(1).click())).size, 'actual');
-    eq(await page.locator('#size-note').textContent(), 'Actual size: A4 page, original scale and positions.');
+    ok(ACTUAL_TOP.test(await page.locator('#size-note').textContent()), 'actual size reports the commanded size');
     eq([converts.at(-1).settings.across,converts.at(-1).settings.along,converts.at(-1).settings.crop],[1,1,false]);
     ok(await page.locator('input[name=position]').first().evaluate(el => el.closest('fieldset').hidden));
+    ok(await page.locator('#layout-choice').isVisible()); ok(await page.locator('#scale-choice').isVisible());
+    await layout(page, 'actual-size-top', W);
+    eq((await applied(page, converts, () => page.locator('#layout-choice .look').nth(1).click())).layout, 'page');
+    ok((await page.locator('#size-note').textContent()).includes('where it is on the PDF page.'));
+    eq((await applied(page, converts, () => page.locator('#scale_marks').click())).scale_marks, false);
+    ok(!(await page.locator('#size-note').textContent()).includes('Measuring scales'));
     ok(await page.locator('#comparison-tools').isHidden());
     ok(await page.locator('#size-correction').isHidden());
     await layout(page, 'actual-size', W);
     // Scaling remains available separately; its placement controls return.
     await applied(page,converts,()=>page.locator('.sizes').first().locator('.look').first().click());
     ok(await page.locator('input[name=position]').first().evaluate(el => !el.closest('fieldset').hidden));
+    ok(await page.locator('#layout-choice').isHidden()); ok(await page.locator('#scale-choice').isHidden());
     // Legacy picture correction is retained for pictures, independently of the PDF path.
     await page.locator('#clear').click();await page.locator('#dropzone').waitFor({state:'visible'});
     await upload(page,'board-50x30mm.png');
@@ -284,7 +329,8 @@ try {
     await page.locator('#size-check').click(); await page.waitForFunction(() => document.getElementById('filename').textContent === 'Size check sheet');
     await page.waitForFunction(() => !document.getElementById('settings').disabled && !document.getElementById('prepared').hidden);
     eq([converts.at(-1).settings.size, converts.at(-1).settings.mode], ['actual', 'threshold']);
-    eq(await page.locator('#size-note').textContent(),'Actual size: A4 page, original scale and positions.');
+    eq([converts.at(-1).settings.layout, converts.at(-1).settings.scale_marks], ['page', false], 'the check sheet keeps its own lines in place');
+    ok((await page.locator('#size-note').textContent()).includes('where it is on the PDF page.'));
     await layout(page, 'size-check-sheet', W);
     ok(await page.locator('#size-correction').isHidden(),'PDF check sheet uses the PDF scale, independently of picture corrections');
     // Kept on the Pi: still there after the app reloads.

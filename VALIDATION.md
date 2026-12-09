@@ -1,3 +1,28 @@
+# A4 PDF Actual size robustness — 1.6.0
+
+No printer, Bluetooth connection or physical print was used. These are software checks.
+Physical size is verified only by measuring a printed sheet's scales.
+
+**Why.** An offline audit (9 December 2026) found that 1.5.0 Actual-size jobs command the
+right size within one dot. It also found that the only observed bad sheets (92 mm for a
+100 mm edge) had their long side running along the paper, mid-sheet. Dad's correct print
+had its long side across the head, near the top. Diagnostics for the bad sheets were
+overwritten by a later check. 1.6.0 therefore makes every print checkable and attributable,
+and defaults to the placement that has worked. It adds no correction factor.
+
+| Check | Result |
+|---|---|
+| Python suite (`python3 -m unittest discover -s tests`) | 130 tests: 129 passed, 1 skipped. The skipped one is the real-driver test, which needs the vendor driver supplied (run separately below) |
+| Real official filters, `tests/test_actual_robust.py` with `THERMAL_F11_VENDOR_DIR`, x86_64 and Pi aarch64 (QEMU) | 16 jobs passed: 4 drawings × 2 layouts × 2 architectures; read-back matches the preview; drawing dots within 1 of nominal; x86_64 and Pi hashes identical |
+| `scripts/verify-f11-actual.py` (now pinned to "As on the page", no scales), both filters | 14 jobs passed; **byte-identical to the 1.5.0 job hashes** for all 14 cases |
+| New read-back decoder vs an independent analysis decoder | Same ink box on 37 vendor jobs (synthetic, v1.4.x and real); at most 35 ms per job |
+| Browser suite (`npm run test:ui`), 360–1920 px | 1,276 checks passed, including placement, scales and size wording, measuring after a print, the phone order of the cards, and that the measuring inputs line up |
+
+Read-back limits: it proves what the bytes command, not how the firmware or paper move. The
+vendor's empty first packet and short first row (sometimes with a few stray bits at the far
+left) sit in its blank lead rows above the print area. They are reported in the commanded
+geometry and excluded from it. Short rows anywhere else stop the print.
+
 # A4 PDF Actual size — 1.5.0
 
 The A4 PDF path renders the full MediaBox at 203 DPI, retains pixel coordinates and

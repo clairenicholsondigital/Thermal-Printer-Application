@@ -19,6 +19,7 @@ async function api(path, body, extra={}) {
 function lookValue() { return document.querySelector('input[name=look]:checked')?.value || 'diagram'; }
 function sizeValue() { return document.querySelector('input[name=size]:checked')?.value || 'fit'; }
 function positionValue() { return document.querySelector('input[name=position]:checked')?.value || 'middle'; }
+function layoutValue() { return document.querySelector('input[name=layout]:checked')?.value || 'top'; }
 // This printer's size correction (printed ÷ intended). Kept on the Pi; the standard F11 setting until one is measured.
 let sizeCorrection = null;
 let correctionReady;
@@ -60,7 +61,8 @@ function settings() {
   const values = {page:Number($('page').value), paper:'a4', dpi:203, orientation:$('orientation').value, rotation:Number($('rotation').value),
     crop:$('crop').checked, margin:Number($('margin').value), mode:$('mode').value, threshold:Number($('threshold').value),
     brightness:Number($('brightness').value), contrast:Number($('contrast').value), coloured_lines:$('coloured_lines').checked,
-    sharpen:$('sharpen').checked, clean_background:$('clean_background').checked, size:sizeValue(), position:positionValue(), ...correction()};
+    sharpen:$('sharpen').checked, clean_background:$('clean_background').checked, size:sizeValue(), position:positionValue(), ...correction(),
+    layout:layoutValue(), scale_marks:$('scale_marks').checked};
   return pdfActual() ? {...values, across:1, along:1, crop:false, rotation:0, orientation:'auto'} : values;
 }
 
@@ -93,6 +95,7 @@ function documentControls() {
   $('prepared').classList.toggle('outdated', dirty);
   const originalPage = pdfActual();
   document.querySelector('input[name=position]').closest('fieldset').hidden = originalPage;
+  $('layout-choice').hidden = !originalPage; $('scale-choice').hidden = !originalPage;
   for (const id of ['orientation','rotation','crop','margin']) $(id).closest('label').hidden = originalPage;
   $('orientation').closest('.field-pair').hidden = originalPage;
   $('comparison-tools').hidden = originalPage;
@@ -104,9 +107,22 @@ function documentControls() {
   const corrected = !result || !result.correction || (result.correction[0] === 1 && result.correction[1] === 1) ? '' : sizeCorrection && sizeCorrection.saved ? ' (corrected for this printer)' : ' (standard F11 setting)';
   if (result && result.size_contract === 'f11-a4-pdf-actual-v1') {
     $('size-note').hidden = false;
-    $('size-note').textContent = 'Actual size: A4 page, original scale and positions.';
-  } else if (mm) $('size-note').textContent = result.actual_size ? `Prints at actual size: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm on A4${corrected}.` : shrunk ? `Too big for actual size, so shrunk to fit: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.` : `Fills the page: prints ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.`;
+    $('size-note').textContent = actualSizeNote(result);
+  } else if (mm) $('size-note').textContent = result.actual_size ? `Prints at actual size: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm on A4${corrected}.` : shrunk ? `Too big for actual size, so shrunk to fit: ${Math.round(mm[0])} × ${Math.round(mm[1])} mm.`
+    // The F11 driver fits a full A4 picture into 1,601 of its 1,680 dots, so Fill A4 prints at about 95.3%.
+    : `Fills the page: prints about ${Math.round(mm[0] * DRIVER_FIT)} × ${Math.round(mm[1] * DRIVER_FIT)} mm.`;
   $('guide-paper').textContent = loose() ? 'Load one A4 sheet, shiny side to the print head.' : 'Check the folded pack can feed freely.';
+}
+const DRIVER_FIT = 1601 / 1680;
+const mmText = v => `${Math.round(v * 10) / 10}`;
+// What the printer is told to print, from the prepared page. Measured size is recorded after printing.
+function actualSizeNote(r) {
+  if (!r.drawing) return 'Actual size: nothing to print on this page.';
+  const [across, along] = r.drawing.mm_at_203dpi;
+  const where = r.layout === 'top' ? `long side across${r.drawing.turned ? ' (turned a quarter turn)' : ''}, 10 mm from the top` : 'where it is on the PDF page';
+  const scales = r.scales || {}, names = {along:'along the paper', across:'across'};
+  const ruler = Object.keys(scales).length ? ` Measuring scales: ${Object.entries(scales).map(([k, v]) => `${v.mm} mm ${names[k]}`).join(', ')}.` : '';
+  return `Actual size: ${mmText(across)} mm across × ${mmText(along)} mm along the paper, ${where}.${ruler}`;
 }
 // Changes apply by themselves (the server prepares the page again).
 function markDirty(delay=400) {
@@ -124,6 +140,7 @@ async function upload(file) {
     job = await api('/api/upload', file, {'Content-Type':file.type || 'application/octet-stream', 'X-Filename':encodeURIComponent(file.name)});
     startDocument();
     // Photos of documents print best with the background cleaned; real photos keep their shading.
+    setChoice('layout', 'top'); $('scale_marks').checked = true;
     setLook('diagram'); $('tone').value = '0'; $('clean_background').checked = true; $('sharpen').checked = true; $('coloured_lines').checked = false; toneChanged();
     setBusy(false); await convert();
   } catch (error) { fail(error); message(''); setBusy(false); downloads(!!result && !dirty); }
@@ -143,7 +160,8 @@ async function openSizeCheck() {
   try {
     job = await api('/api/size-check', '');
     startDocument();
-    setLook('text'); setChoice('size', 'actual'); setChoice('position', 'middle'); $('tone').value = '0';
+    // The sheet's own lines are its scales: keep it exactly where it is on the page.
+    setLook('text'); setChoice('size', 'actual'); setChoice('position', 'middle'); setChoice('layout', 'page'); $('scale_marks').checked = false; $('tone').value = '0';
     $('clean_background').checked = false; $('sharpen').checked = false; $('coloured_lines').checked = false; $('crop').checked = true; toneChanged();
     setBusy(false); await convert();
   } catch (error) { fail(error); message(''); setBusy(false); }
@@ -187,10 +205,10 @@ $('page-next').addEventListener('click', () => goToPage(Number($('page').value) 
 $('page').addEventListener('change', () => goToPage(Number($('page').value) || 1));
 // Adjust
 document.querySelectorAll('input[name=look]').forEach(el => el.addEventListener('change', () => { const look = lookValue(); $('clean_background').checked = look !== 'photo'; $('sharpen').checked = true; toneChanged(); markDirty(0); }));
-document.querySelectorAll('input[name=size],input[name=position]').forEach(el => el.addEventListener('change', () => markDirty(0)));
+document.querySelectorAll('input[name=size],input[name=position],input[name=layout]').forEach(el => el.addEventListener('change', () => markDirty(0)));
 $('tone').addEventListener('input', toneChanged);
 $('tone').addEventListener('change', () => markDirty(0));
-for (const id of ['orientation','rotation','crop','sharpen','coloured_lines','clean_background','margin']) $(id).addEventListener('change', () => markDirty(0));
+for (const id of ['orientation','rotation','crop','sharpen','coloured_lines','clean_background','margin','scale_marks']) $(id).addEventListener('change', () => markDirty(0));
 $('make-comparison').addEventListener('click', () => { if (!$('detail-x').reportValidity() || !$('detail-y').reportValidity()) return; convert({x:Number($('detail-x').value), y:Number($('detail-y').value)}); });
 $('normal-page').addEventListener('click', () => convert());
 // Preview

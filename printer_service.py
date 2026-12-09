@@ -14,6 +14,9 @@ from bluetooth_link import BlueZ, Cancelled, PairingPrompt, PrinterError, RFCOMM
 from printer_driver import find_driver, prepare_job, test_page
 from update_manager import atomic_json, metadata
 
+JOURNAL_LIMIT = 30
+MEASURE_TOLERANCE_MM = 0.5   # about four printer dots: a careful ruler reading on a printed scale
+
 DEFAULTS = {"address":"E2:BF:FB:66:30:50","channel":1,"media":101,"density":8,
             "print_mode":5,"chunk_size":256,"pause_ms":50}
 
@@ -72,6 +75,11 @@ class PrinterService:
         self.checked_job = None
         self.readiness = None
         self.last_print = None
+        # Kept beside the printer settings, so it survives app restarts and updates. A check never
+        # replaces the record of a print: every operation that prepares or sends a page is its own entry.
+        self.journal_path = self.config_path.with_name("print-journal.json")
+        self.journal_error = None
+        self.journal = self.load_journal()
         self.paper_path = self.config_path.with_name("paper-state.json")
         self.paper_check = None
         try:
@@ -110,7 +118,8 @@ class PrinterService:
                              "discovery":self.discovery,"bluetooth_error":self.discovery_error,
                              "connection":self.link.state(),"prompt":self.prompts.public(),
                              "pairing_display":self.bluez.display if self.bluez else None,
-                             "last_print":self.last_print,"paper_check":self.paper_check,"config_warning":self.config_warning,"readiness":self.readiness})
+                             "last_print":self.last_print,"paper_check":self.paper_check,"config_warning":self.config_warning,"readiness":self.readiness,
+                             "last_record":self.last_record(),"journal_error":self.journal_error})
 
     def active(self):
         with self.lock:
@@ -178,6 +187,12 @@ class PrinterService:
         with self.lock:
             self.task.update(message=message,status=status,finished=time.time())
             self.report["task"] = deepcopy(self.task)
+            task = deepcopy(self.task)
+        if task["kind"] in ("print","test","check","check-test"):
+            transfer = self.report.get("transfer")
+            self.record(task["id"],kind={"check-test":"check"}.get(task["kind"],task["kind"]),
+                        status=status,message=message,finished=task["finished"],
+                        **({"transfer":transfer} if transfer else {}))
 
     def _work(self,kind,config,snapshot):
         try:
@@ -239,6 +254,83 @@ class PrinterService:
                         "before printing the whole page again.") if kind in ("print","test") and self.paper_check else ""
             self.finish(str(exc) + recovery,"failed")
 
+    def load_journal(self):
+        try:
+            entries = json.loads(self.journal_path.read_text())
+            if not isinstance(entries,list) or not all(isinstance(e,dict) and isinstance(e.get("id"),str) for e in entries):
+                raise ValueError("Invalid print journal")
+            return entries[-JOURNAL_LIMIT:]
+        except FileNotFoundError:
+            return []
+        except (OSError,ValueError):
+            # Keep the unreadable file for inspection; start a fresh journal.
+            try:
+                self.journal_path.rename(self.journal_path.with_name(self.journal_path.name+".invalid-"+uuid.uuid4().hex))
+            except OSError:
+                pass
+            self.journal_error = "The saved print history could not be read, so a new one was started."
+            return []
+
+    def record(self,identifier,**fields):
+        """Add to (or start) the journal entry for one task and save it straight away.
+        A write failure is reported, never allowed to stop or alter a print."""
+        with self.lock:
+            entry = next((e for e in self.journal if e["id"]==identifier),None)
+            if entry is None:
+                entry = {"id":identifier}
+                self.journal.append(entry)
+                del self.journal[:-JOURNAL_LIMIT]
+            entry.update(deepcopy(fields))
+            try:
+                self.journal_path.parent.mkdir(parents=True,exist_ok=True)
+                atomic_json(self.journal_path,self.journal)
+                self.journal_error = None
+            except OSError as exc:
+                self.journal_error = f"The print history could not be saved ({exc.strerror or exc})."
+            return deepcopy(entry)
+
+    @staticmethod
+    def summary(info):
+        """What a page commanded, from its preparation diagnostics, for the journal."""
+        commanded = info.get("commanded") or {}
+        return {"preview_sha256":info.get("preview_sha256"),"job_sha256":info.get("job_sha256"),
+                "raster_sha256":info.get("raster_sha256"),"bytes":info.get("bytes"),"options":info.get("options"),
+                "size_contract":(info.get("geometry") or {}).get("contract"),
+                "commanded":{k:commanded.get(k) for k in ("ink_box_dots","ink_dots","nominal_mm_at_203dpi","rows",
+                             "head_dots","matches_preview","tolerance_dots","incomplete_lead_rows","error") if k in commanded}}
+
+    def last_record(self):
+        with self.lock:
+            entry = next((e for e in reversed(self.journal) if e.get("kind") in ("print","test")),None)
+            return deepcopy(entry)
+
+    def measure(self,identifier,values):
+        """Record ruler readings of the printed scales against one print. Never changes printing."""
+        with self.lock:
+            if self.active():
+                raise PrinterError("Measure the sheet after printing has stopped.")
+            entry = next((e for e in self.journal if e["id"]==identifier and e.get("kind")=="print"),None)
+            if not entry:
+                raise PrinterError("That print is no longer in the print history.")
+            scales = (entry.get("page") or {}).get("scales") or {}
+        if not isinstance(values,dict) or not values or set(values)-{"along","across"}:
+            raise PrinterError("Enter the measured length of the scale along the paper, across, or both.")
+        results = {}
+        for axis,value in values.items():
+            if axis not in scales:
+                raise PrinterError("That print has no measuring scale in this direction.")
+            if type(value) not in (int,float) or not 1 <= value <= 300:
+                raise PrinterError("Enter each measurement in millimetres, between 1 and 300.")
+            commanded = scales[axis]["nominal_mm_at_203dpi"]
+            difference = round(value-commanded,2)
+            results[axis] = {"measured_mm":value,"commanded_mm":commanded,"scale_mm":scales[axis]["mm"],
+                             "dots":scales[axis]["dots"],"difference_mm":difference,
+                             "percent":round(100*value/commanded,2),
+                             "within_tolerance":abs(difference) <= MEASURE_TOLERANCE_MM}
+        measurement = {"at":time.time(),"tolerance_mm":MEASURE_TOLERANCE_MM,"results":results}
+        history = list(entry.get("measurements") or [])+[measurement]
+        return self.record(identifier,measurements=history[-10:])
+
     @staticmethod
     def job_key(snapshot,config):
         return hashlib.sha256(snapshot[0]+json.dumps({'metadata':snapshot[1],'config':config},sort_keys=True).encode()).hexdigest()
@@ -255,7 +347,16 @@ class PrinterService:
         data,info = prepare_job(snapshot[0],snapshot[1],config,job_dir,self.cancel_event,self.update)
         with self.lock:
             self.report["preparation"] = info
+        self.record(self.task["id"],kind={"check-test":"check"}.get(kind,kind),started=self.task["started"],
+                    app_version=self.report["app_version"],config=config,**self.journal_page(snapshot,info))
         return data,info
+
+    def journal_page(self,snapshot,info):
+        meta = snapshot[1] if snapshot else {}
+        page = {key:meta.get(key) for key in ("size_contract","layout","drawing","scales","orientation",
+                                              "pdf_rotate","pdf_landscape","content_mm") if key in meta}
+        page["settings"] = meta.get("settings")
+        return {**self.summary(info),"page":page}
 
     def _check(self,snapshot,config):
         with self.lock:
@@ -294,6 +395,8 @@ class PrinterService:
             _,data,info = cached
             with self.lock:
                 self.report.update(kind=kind,preparation=info,used_checked_job=True)
+            self.record(self.task["id"],kind=kind,started=self.task["started"],app_version=self.report.get("app_version"),
+                        config=config,used_checked_job=True,**self.journal_page(snapshot,info))
         else:
             data,info = self.prepare(snapshot,config,kind)
         self.update("Sending printer data over Bluetooth. Do not start another print job.",total=len(data))
@@ -320,6 +423,7 @@ class PrinterService:
         with self.lock:
             self.report["transfer"] = transfer
             self.set_paper_check("check")
+        self.record(self.task["id"],transfer=transfer)
 
     def cancel(self):
         with self.lock:
@@ -348,12 +452,14 @@ class PrinterService:
                 self.set_paper_check("uncertain")
             self.last_print["outcome"] = outcome
             self.report["observed_result"] = deepcopy(self.last_print)
+        self.record(identifier,outcome=outcome,outcome_at=time.time())
 
     def diagnostics(self):
         with self.lock:
             report = deepcopy(self.report)
             report.update(task=deepcopy(self.task),connection=self.link.diagnostics(),driver=self.driver,
-                          bluetooth_error=self.discovery_error)
+                          bluetooth_error=self.discovery_error,
+                          print_journal=deepcopy(self.journal),journal_error=self.journal_error)
         log = self.directory/"last-job/driver.log"
         if log.exists():
             with log.open("rb") as stream:

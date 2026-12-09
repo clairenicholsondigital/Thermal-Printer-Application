@@ -301,6 +301,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/printer/outcome":
                 service.outcome(data.get("task_id"),data.get("outcome"))
                 return self.json_response({"ok":True})
+            if path == "/api/printer/measurement":
+                return self.json_response(service.measure(data.get("task_id"),data.get("measured")))
             if path != "/api/printer/action":
                 return self.error("Not found.",404)
             snapshot = None
